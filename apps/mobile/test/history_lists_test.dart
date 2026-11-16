@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
@@ -13,8 +14,12 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Json home;
   late List<MethodCall> calls;
+  List<Json>? serverOrders;
+  Completer<void>? firstTimeLookupGate;
   setUp(() {
     calls = [];
+    serverOrders = null;
+    firstTimeLookupGate = null;
     home = {'authorization': {}, 'permissions': {}, 'plans': [], 'tasks': [],
       'orders': [], 'messages': [], 'venues': []};
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
@@ -23,6 +28,26 @@ void main() {
       if (call.method == 'deleteExecutionRecord') {
         (home['tasks'] as List).removeWhere((row) => row['id'] == (call.arguments as Map)['id']);
       }
+      if (call.method == 'loadMoreOrders' && serverOrders != null) {
+        final current = (home['orders'] as List).cast<Json>();
+        home['orders'] = [...current, ...serverOrders!.skip(current.length).take(10)];
+        home['orders_has_more'] = (home['orders'] as List).length < serverOrders!.length;
+        return jsonEncode(home['orders']);
+      }
+      if (call.method == 'orderTimes') {
+        final gate = firstTimeLookupGate;
+        firstTimeLookupGate = null;
+        if (gate != null) await gate.future;
+        final ids = ((call.arguments as Map)['ids'] as List).cast<String>();
+        final result = [for (final id in ids) {'order_id': id, 'booking_times': [
+          {'date': '2026-11-14', 'interval_time': '18:30-21:00'}]}];
+        for (final row in (home['orders'] as List).cast<Json>()) {
+          if (ids.contains(row['order_id'])) row['booking_times'] = result.firstWhere((r) => r['order_id'] == row['order_id'])['booking_times'];
+        }
+        return jsonEncode(result);
+      }
+      if (call.method == 'orderEntryPass') { return jsonEncode({'passes':[
+        {'date':'2026-11-14','range':'12:00-14:00','area_name':'测试区','payload':'synthetic|entry'}]}); }
       return call.method == 'home' ? jsonEncode(home) : null;
     });
   });
@@ -48,6 +73,11 @@ void main() {
     int count() => tester.widget<ListView>(list).childrenDelegate.estimatedChildCount!;
     final initial = count();
     expect(initial, 11);
+    expect(find.descendant(of: find.byKey(const ValueKey('order-0')),
+      matching: find.text('2026-11-14 18:30-21:00')), findsOneWidget);
+    expect([for (final c in calls.where((c) => c.method == 'orderTimes')) ...((c.arguments as Map)['ids'] as List)],
+      List.generate(10, (i) => '$i'));
+    expect(calls.where((c) => c.method == 'orderTimes').every((c) => ((c.arguments as Map)['ids'] as List).length <= 2), isTrue);
     final height = tester.getSize(panel).height;
     expect(height, greaterThan(280));
     expect(tester.getBottomLeft(panel).dy, closeTo(tester.getTopLeft(find.byType(NavigationBar)).dy, 1));
@@ -60,6 +90,7 @@ void main() {
     expect(count(), initial + 10);
     await tester.drag(list, const Offset(0, -1400)); await tester.pumpAndSettle();
     expect(count(), initial + 15);
+    expect(calls.where((c) => c.method == 'orderTimes').length, 13);
     await tester.drag(list, const Offset(0, -1400)); await tester.pumpAndSettle();
     expect(count(), initial + 15);
     expect(tester.getSize(panel).height, height);
@@ -70,6 +101,71 @@ void main() {
     expect(tester.getSize(panel).height, closeTo(height + 200, 1));
     await tester.pumpWidget(const SizedBox.shrink());
   });
+
+  testWidgets('older school pages are fetched only when scrolling beyond loaded orders', (tester) async {
+    serverOrders = List.generate(25, (i) => {'order_id':'page-$i','stadium_name':'场馆 $i',
+      'booking_times':[{'date':'2026-11-14','interval_time':'12:00-14:00'}]});
+    home['orders'] = serverOrders!.take(10).toList(); home['orders_has_more'] = true;
+    await open(tester, height: 800);
+    await tester.tap(find.text('订单').last); await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 6));
+    expect(calls.where((c) => c.method == 'loadMoreOrders'), isEmpty);
+    final list = find.byKey(const ValueKey('school-orders-list'));
+    await tester.drag(list, const Offset(0,-700)); await tester.pumpAndSettle();
+    expect((home['orders'] as List).length, greaterThanOrEqualTo(20));
+    await tester.drag(list, const Offset(0,-1800)); await tester.pumpAndSettle();
+    expect((home['orders'] as List).length, 25);
+    expect(calls.where((c) => c.method == 'loadMoreOrders').length, 2);
+    expect(home['orders_has_more'], false);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('opening a QR order pauses further background appointment time batches', (tester) async {
+    final gate = Completer<void>(); firstTimeLookupGate = gate;
+    home['orders'] = List.generate(10, (i) => {'order_id':'qr-$i','stadium_name':'测试场馆','detail':[]});
+    await open(tester, height: 800);
+    await tester.tap(find.text('订单').last); await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'orderTimes').length, 1);
+    await tester.tap(find.byKey(const ValueKey('order-qr-0'))); await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'orderEntryPass').length, 1);
+    gate.complete(); await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'orderTimes').length, 1);
+    await tester.tapAt(const Offset(4,4)); await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'orderTimes').length, 5);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  test('order appointment times include all dates, deduplicate and never use creation time', () {
+    expect(orderTimeLines({'created_at': 1, 'booking_times': [
+      {'date':'2026-11-15','interval_time':'12:00-14:00'},
+      {'date':'2026-11-14','interval_time':'18:30-21:00'},
+      {'date':'2026-11-14','interval_time':'18:30-21:00'}]}),
+      ['2026-11-14 18:30-21:00','2026-11-15 12:00-14:00']);
+    expect(orderTimeLines({'detail':[{'date':'2026-11-14','interval_time':'12:00-14:00'}]}),
+      ['2026-11-14 12:00-14:00']);
+    expect(orderTimeLines({'created_at':1}), isEmpty);
+  });
+
+  for (final layout in [(const Size(375, 800), 2.0), (const Size(844, 390), 1.2)]) {
+    testWidgets('appointment date and range fit ${layout.$1} with text scale ${layout.$2}', (tester) async {
+      home['orders'] = [{'order_id':'timed','stadium_name':'翔安校区游泳馆','audit_status_text':'已取消',
+        'booking_times':[{'date':'2026-11-14','interval_time':'18:30-21:00'}]}];
+      tester.view.physicalSize = layout.$1; tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize); addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(MaterialApp(builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(layout.$2), disableAnimations: true), child: child!),
+        home: const LocalHomePage()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('订单').last); await tester.pumpAndSettle();
+      if (layout.$1.width > layout.$1.height) {
+        await tester.drag(find.byType(CustomScrollView), const Offset(0,-400)); await tester.pumpAndSettle();
+      }
+      expect(find.text('2026-11-14 18:30-21:00'), findsOneWidget);
+      expect(calls.where((c) => c.method == 'orderTimes'), isEmpty);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   testWidgets('local messages keep a fixed height and load more inside their own scroll area', (tester) async {
     home['messages'] = List.generate(25, (i) => {'id': '$i', 'text': '测试消息 $i', 'created_at': 1});

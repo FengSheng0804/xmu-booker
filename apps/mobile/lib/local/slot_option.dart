@@ -16,21 +16,34 @@ class SlotAvailability {
     final defaultTotal = _number(row['personal_num']) ?? 0;
     var booked = 0, total = 0;
     var open = false, hasAvailableStatus = false;
+    var matchingSlots = 0;
+    var allMatchingFull = true;
     for (final slot in entries) {
-      final used = _number(slot['selected'] ?? slot['booked']) ?? 0;
+      final reportedUsed = _number(slot['selected'] ?? slot['booked']);
+      final used = reportedUsed ?? 0;
       final capacity =
           _number(slot['personal_num'] ?? slot['capacity'] ?? slot['total']) ??
               defaultTotal;
       booked += used.toInt();
       total += capacity.toInt();
-      final statusAvailable = slot['status'] == 'available' &&
-          (slot['date'] == null || slot['date'] == row['date']) &&
+      final matchesDate = slot['date'] == null || slot['date'] == row['date'];
+      if (matchesDate) {
+        matchingSlots++;
+        // Schools may mark a sold-out area unavailable as well. Positive known
+        // capacity and an explicit booked count establish fullness independently
+        // of the opening flag; absent/zero capacity is not evidence of fullness.
+        allMatchingFull &= capacity > 0 && reportedUsed != null &&
+            reportedUsed >= capacity;
+      }
+      final statusAvailable = slot['status'] == 'available' && matchesDate &&
           '${slot['is_can_choose']}' != '0';
       hasAvailableStatus |= statusAvailable;
       open |= statusAvailable && capacity > used;
     }
     String? reason;
-    if ('${row['is_can_choose']}' == '0' ||
+    if (matchingSlots > 0 && allMatchingFull) {
+      reason = '已约满';
+    } else if ('${row['is_can_choose']}' == '0' ||
         (row['status'] != null && row['status'] != 'available')) {
       reason = '${row['is_can_choose_tips'] ?? ''}'.trim();
       if (reason.isEmpty) reason = '未开放预约';

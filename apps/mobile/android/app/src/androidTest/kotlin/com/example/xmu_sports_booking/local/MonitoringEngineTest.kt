@@ -18,6 +18,7 @@ class MonitoringEngineTest {
     private val prefsName = "isolated_reconciliation_test_monitor_" + UUID.randomUUID()
     private lateinit var db: LocalDatabase
     private lateinit var engine: LocalEngine
+    private val day get() = LocalEngine.nowDate().plusDays(1).toString()
     private var selected = 10
     private var submits = 0
     private var preparations = 0
@@ -39,7 +40,7 @@ class MonitoringEngineTest {
             route.endsWith("getStadiumDetails") -> result.json.put("data", JSONObject("{name:'Synthetic Gym',user_range:0,venue:[{category_id:8,name:'Fitness',list:[{venue_id:14}]}]}"))
             route.endsWith("getInterval") -> {
                 if (failInventory) throw java.net.SocketTimeoutException("private query")
-                result.json.put("data", JSONObject("{is_can_choose:1,personal_num:10,time_slot_list:[{date:'2026-11-14',week:6,week_name:'Saturday',time_range:'16:30-18:00',slots:[{date:'2026-11-14',status:'available',selected:$selected,price:0,area_name:'A',column_id:67,interval_id:81}]}]}"))
+                result.json.put("data", JSONObject("{is_can_choose:1,personal_num:10,time_slot_list:[{date:'$day',week:6,week_name:'Saturday',time_range:'16:30-18:00',slots:[{date:'$day',status:'available',selected:$selected,price:0,area_name:'A',column_id:67,interval_id:81}]}]}"))
             }
             route.endsWith("getVenueConfig") -> result.json.put("data", JSONObject("{info:{isCanAppoint:true,needRemark:0,verify_phone:0}}"))
             route.endsWith("chooseVerify") -> preparations++
@@ -47,16 +48,16 @@ class MonitoringEngineTest {
             route.endsWith("addOrder") -> {
                 submits++
                 if (failSubmit) throw java.net.SocketTimeoutException("private submit")
-                orders.put(JSONObject("{uid:'4242',order_id:'synthetic-order',stadium_id:16,venue_id:14,category_id:8,stadium_name:'Synthetic Gym',project_name:'Fitness',audit_status_text:'已预约',detail:[{date:'2026-11-14',interval_time:'16:30-18:00',area_id:67,area_name:'A',status:1}]}"))
+                orders.put(JSONObject("{uid:'4242',order_id:'synthetic-order',stadium_id:16,venue_id:14,category_id:8,stadium_name:'Synthetic Gym',project_name:'Fitness',audit_status_text:'已预约',detail:[{date:'$day',interval_time:'16:30-18:00',area_id:67,area_name:'A',status:1}]}"))
             }
             else -> error("UNEXPECTED_ROUTE")
         }
         result
     }
     private fun plan(id: String): JSONObject = JSONObject()
-        .put("id", id).put("name", "Synthetic monitor").put("repeat", "ONCE").put("date", "2026-11-14")
+        .put("id", id).put("name", "Synthetic monitor").put("repeat", "ONCE").put("date", day)
         .put("venue", JSONObject("{stadium_id:16,venue_id:14,category_id:8,stadium_name:'Synthetic Gym',project_name:'Fitness'}"))
-        .put("weekdays", JSONObject().put("6", JSONArray().put("16:30-18:00")))
+        .put("weekdays", JSONObject().put(java.time.LocalDate.parse(day).dayOfWeek.value.toString(), JSONArray().put("16:30-18:00")))
         .put("owner_digest", "synthetic-owner").put("execution_mode", "MONITOR").put("poll_seconds", 30)
         .put("monitor_start_at", System.currentTimeMillis() - 1000).put("monitor_end_at", System.currentTimeMillis() + 3600000)
         .put("release_time", "00:00:00").put("execution_time", "00:00:00").put("days_before", 0)

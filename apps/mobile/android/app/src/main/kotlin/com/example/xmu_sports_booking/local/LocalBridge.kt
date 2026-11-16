@@ -18,6 +18,7 @@ class LocalBridge(private val activity: FlutterActivity, private val channel: Me
     AutoCloseable {
     private val worker = Executors.newSingleThreadExecutor()
     private val reads = Executors.newFixedThreadPool(2)
+    private val backgroundReads = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var closed = false
 
@@ -51,7 +52,8 @@ class LocalBridge(private val activity: FlutterActivity, private val channel: Me
                     result.success(null)
                 }
                 else ->
-                    (if (call.method in setOf("syncOrders", "syncCatalog", "availability", "orderEntryPass")) reads else worker).execute {
+                    (if (call.method == "orderTimes") backgroundReads else if (call.method in
+                        setOf("syncOrders", "loadMoreOrders", "syncCatalog", "availability", "orderEntryPass")) reads else worker).execute {
                         try {
                             val engine = LocalEngine.get(activity)
                             engine.initialize()
@@ -59,6 +61,8 @@ class LocalBridge(private val activity: FlutterActivity, private val channel: Me
                                 when (call.method) {
                                     "home" -> engine.home().also { engine.requestReconciliation() }
                                     "syncOrders" -> engine.syncOrders()
+                                    "loadMoreOrders" -> engine.loadMoreOrders()
+                                    "orderTimes" -> engine.orderTimes(call.argument<List<String>>("ids") ?: emptyList())
                                     "syncCatalog" -> engine.syncCatalog()
                                     "availability" ->
                                         engine.availability(
@@ -147,5 +151,6 @@ class LocalBridge(private val activity: FlutterActivity, private val channel: Me
         channel.setMethodCallHandler(null)
         worker.shutdownNow()
         reads.shutdownNow()
+        backgroundReads.shutdownNow()
     }
 }

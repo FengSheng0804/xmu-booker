@@ -23,6 +23,9 @@ class _LocalHomePageState extends State<LocalHomePage>
   int visibleOrders = 10, visibleMessages = 10;
   final messageScroll = ScrollController();
   final orderScroll = ScrollController();
+  bool loadingOrderTimes = false;
+  bool orderSheetOpen = false, loadingMoreOrders = false;
+  final attemptedOrderTimes = <String>{};
   Timer? timer;
   static const titles = ['本机预约', '计划与任务', '学校订单', '本机设置'];
   @override
@@ -105,9 +108,45 @@ class _LocalHomePageState extends State<LocalHomePage>
       false;
   List<Json> rows(String key) => ((data?[key] as List?) ?? []).cast<Json>();
 
+  Future<void> loadOrderTimes() async {
+    if (!mounted || tab != 2 || busy || loadingOrderTimes || orderSheetOpen || loadingMoreOrders) return;
+    final ids = rows('orders').take(visibleOrders).where((order) =>
+      !order.containsKey('booking_times') && orderTimeLines(order).isEmpty &&
+      !attemptedOrderTimes.contains('${order['order_id']}'))
+      .map((order) => '${order['order_id']}').take(2).toList();
+    if (ids.isEmpty) return;
+    loadingOrderTimes = true;
+    attemptedOrderTimes.addAll(ids);
+    try {
+      await api.orderTimes(ids);
+      await refresh(silent: true);
+    } catch (_) {
+      // Keep cached orders usable; a manual school sync allows another time lookup.
+    } finally {
+      loadingOrderTimes = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> loadMoreOrders() async {
+    if (loadingMoreOrders || busy || data?['orders_has_more'] != true) return;
+    setState(() => loadingMoreOrders = true);
+    try {
+      await api.loadMoreOrders();
+      visibleOrders += 10;
+      await refresh(silent: true);
+    } catch (e) {
+      if (mounted) setState(() => error = localError(e));
+    } finally {
+      if (mounted) setState(() => loadingMoreOrders = false);
+    }
+  }
+
   Widget pageHint(String kind, int visible, int total) => Padding(
       key: ValueKey('$kind-page-footer'), padding: const EdgeInsets.all(12),
-      child: Text(visible < total ? '继续下滑加载更多${kind == 'orders' ? '订单' : '消息'}（已显示 $visible/$total）'
+      child: Text(kind == 'orders' && loadingMoreOrders ? '正在加载更多订单…' :
+          visible < total || (kind == 'orders' && data?['orders_has_more'] == true)
+          ? '继续下滑加载更多${kind == 'orders' ? '订单' : '消息'}（已显示 $visible/$total）'
           : '已显示全部${kind == 'orders' ? '订单' : '消息'}'));
 
   Future<void> deleteRecord(Json task) async {
@@ -230,6 +269,7 @@ class _LocalHomePageState extends State<LocalHomePage>
                     }),
             child: const Text('同步学校场馆与当前时段')),
         Text('最近同步：${beijingMillis(data?['venues_updated_at'])}'),
+        if (data?['catalog_refreshing'] == true) const Text('场馆列表已可用，正在后台核对更新…'),
         if (rows('venues').isEmpty) const Text('尚无已校验场馆。完成授权后同步。'),
         if (campus != null)
           DropdownButtonFormField<String>(
@@ -404,13 +444,16 @@ class _LocalHomePageState extends State<LocalHomePage>
                     ]))));
   }
 
-  List<Widget> orders() => [
+  List<Widget> orders() {
+    WidgetsBinding.instance.addPostFrameCallback((_) => loadOrderTimes());
+    return [
         Text('本机缓存 ${rows('orders').length} 条学校订单'),
         FilledButton.tonal(
             onPressed: busy
                 ? null
                 : () => action(() async {
                       await api.syncOrders();
+                      attemptedOrderTimes.clear();
                       visibleOrders = 10;
                       if (orderScroll.hasClients) orderScroll.jumpTo(0);
                     }),
@@ -423,7 +466,10 @@ class _LocalHomePageState extends State<LocalHomePage>
             : NotificationListener<ScrollNotification>(onNotification: (notification) {
                 if (notification.depth == 0 && notification is ScrollUpdateNotification &&
                     (notification.scrollDelta ?? 0) > 0 && notification.metrics.extentAfter < 100 &&
-                    visibleOrders < rows('orders').length) { setState(() => visibleOrders += 10); }
+                    !loadingMoreOrders) {
+                  if (visibleOrders < rows('orders').length) { setState(() => visibleOrders += 10); }
+                  else { unawaited(loadMoreOrders()); }
+                }
                 return true;
               }, child: Scrollbar(controller: orderScroll, thumbVisibility: true,
                 child: ListView.builder(key: const ValueKey('school-orders-list'), controller: orderScroll,
@@ -434,22 +480,34 @@ class _LocalHomePageState extends State<LocalHomePage>
                     final order = rows('orders')[index];
                     return Card(key: ValueKey('order-${order['order_id']}'), child: ListTile(
             title: Text('${order['stadium_name'] ?? '学校预约'} · ${order['audit_status_text'] ?? '查看详情'}'),
-            subtitle: Text([for (final d in ((order['detail'] as List?) ?? []).cast<Map>())
-              '${d['date']} ${d['interval_time']} · ${d['status_text'] ?? ''}'].join('\n'), maxLines: 2, overflow: TextOverflow.ellipsis),
+            subtitle: Text(orderTimeLines(order).isNotEmpty ? orderTimeLines(order).join('\n') :
+              order.containsKey('booking_times') ? '学校暂未返回预约时间' :
+              attemptedOrderTimes.contains('${order['order_id']}') && !loadingOrderTimes
+                ? '预约时间暂未取得，请重新同步' : '正在读取预约日期与时段…',
+              maxLines: 2, overflow: TextOverflow.ellipsis),
             trailing: const Icon(Icons.chevron_right), onTap: () => showOrder(order)));
                   })))),
       ];
-  void showOrder(Json order) {
-    showModalBottomSheet<void>(context: context, isScrollControlled: true,
+  }
+  Future<void> showOrder(Json order) async {
+    orderSheetOpen = true;
+    try {
+    await showModalBottomSheet<void>(context: context, isScrollControlled: true,
       builder: (c) => SafeArea(child: SingleChildScrollView(padding: const EdgeInsets.all(24),
         child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Text('${order['stadium_name'] ?? '学校预约'}', style: Theme.of(c).textTheme.titleLarge),
           Text('${order['project_name'] ?? ''} · ${order['audit_status_text'] ?? ''}'),
+          if (((order['detail'] as List?) ?? []).isEmpty)
+            for (final line in orderTimeLines(order)) Text(line),
           for (final d in ((order['detail'] as List?) ?? []).cast<Map>())
             Text('${d['date']} ${d['interval_time']} · ${d['area_name']} · ${d['status_text'] ?? ''}'),
           SelectableText('学校订单号：${order['order_id']}'),
           EntryPassView(orderId: '${order['order_id']}'),
         ]))));
+    } finally {
+      orderSheetOpen = false;
+      if (mounted) setState(() {});
+    }
   }
   List<Widget> settings() {
     final permissions = (data?['permissions'] as Map?) ?? {};

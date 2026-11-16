@@ -3,6 +3,18 @@ import 'package:flutter/services.dart';
 
 typedef Json = Map<String, dynamic>;
 
+List<String> orderTimeLines(Json order) {
+  final times = (order['booking_times'] as List?) ?? [];
+  final details = times.isNotEmpty ? times : (order['detail'] as List?) ?? [];
+  final lines = <String>{};
+  for (final row in details.whereType<Map>()) {
+    final date = '${row['date'] ?? ''}'.trim();
+    final range = '${row['interval_time'] ?? ''}'.trim();
+    if (date.isNotEmpty && range.isNotEmpty) lines.add('$date $range');
+  }
+  return lines.toList()..sort();
+}
+
 /// Native Room is authoritative; this interface has no base URL or HTTP client.
 class LocalApi {
   const LocalApi();
@@ -13,6 +25,10 @@ class LocalApi {
       jsonDecode((await call<String>('home'))!) as Json;
   Future<List<Json>> syncOrders() async =>
       (jsonDecode((await call<String>('syncOrders'))!) as List).cast<Json>();
+  Future<List<Json>> orderTimes(List<String> ids) async =>
+      (jsonDecode((await call<String>('orderTimes', {'ids': ids}))!) as List).cast<Json>();
+  Future<List<Json>> loadMoreOrders() async =>
+      (jsonDecode((await call<String>('loadMoreOrders'))!) as List).cast<Json>();
   Future<List<Json>> syncCatalog() async =>
       (jsonDecode((await call<String>('syncCatalog'))!) as List).cast<Json>();
   Future<Json> availability(Json target) async => jsonDecode(

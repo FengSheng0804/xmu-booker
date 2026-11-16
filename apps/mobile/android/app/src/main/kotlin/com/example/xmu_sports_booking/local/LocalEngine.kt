@@ -31,6 +31,9 @@ internal constructor(
     private var initialized = false
     private var reconciliationRunning = false
     private var lastReconciliationAttempt = 0L
+    private val orderPagingLock = Any()
+    @Volatile private var catalogRefreshing = false
+    private val catalogRefreshWorker by lazy { java.util.concurrent.Executors.newSingleThreadExecutor() }
     private val reconciliationWorker by lazy {
         java.util.concurrent.Executors.newSingleThreadExecutor()
     }
@@ -213,6 +216,8 @@ internal constructor(
                 ),
             )
             .put("orders", JSONArray(dao.cached("orders")?.json ?: "[]"))
+            .put("orders_has_more", JSONArray(dao.cached("order_pages")?.json ?: "[]")
+                .optJSONObject(0)?.optBoolean("has_more", false) ?: false)
             .put(
                 "venues",
                 dao.cached("venues")?.json?.let { cached ->
@@ -221,6 +226,7 @@ internal constructor(
             )
             .put("orders_updated_at", dao.cached("orders")?.updatedAt ?: 0)
             .put("venues_updated_at", dao.cached("venues")?.updatedAt ?: 0)
+            .put("catalog_refreshing", catalogRefreshing)
             .put("permissions", LocalScheduler.permissions(context))
     }
 
@@ -299,19 +305,86 @@ internal constructor(
     private fun cacheCurrent(key: String, value: JSONArray, owner: String, epoch: Long) =
         synchronized(this) {
             check(epoch() == epoch && ownerDigest() == owner) { "AUTHORIZATION_CHANGED" }
+            if (key == "orders") {
+                val oldRows = JSONArray(dao.cached("orders")?.json ?: "[]")
+                val old = (0 until oldRows.length()).associateBy { index -> oldRows.getJSONObject(index).optString("order_id") }
+                for (index in 0 until value.length()) {
+                    val row = value.getJSONObject(index)
+                    val prior = old[row.optString("order_id")]?.let { i -> oldRows.getJSONObject(i) }
+                    if (prior != null && prior.optString("uid") == row.optString("uid") &&
+                        prior.optString("stadium_name") == row.optString("stadium_name") &&
+                        prior.optString("project_name") == row.optString("project_name")) {
+                        prior.optJSONArray("booking_times")?.let { times -> row.put("booking_times", times) }
+                    }
+                }
+            }
             cache(key, value)
         }
 
-    fun syncOrders(): JSONArray {
+    fun syncOrders(): JSONArray = synchronized(orderPagingLock) {
         val owner = ownerDigest()
         val epoch = epoch()
         val reconcile = dao.pendingReconciliation().isNotEmpty()
-        return readSession().use { session ->
-            session.orders(reconcile).also {
-                cacheCurrent("orders", it, owner, epoch)
+        readSession().use { session ->
+            (if (reconcile) session.orders(true) else session.displayOrderPage(1)).also {
+                synchronized(this) {
+                    cacheCurrent("orders", it, owner, epoch)
+                    cache("order_pages", JSONArray().put(JSONObject().put("next_page", 2)
+                        .put("has_more", !reconcile && it.length() >= 10)))
+                }
                 if (reconcile) reconcileOrders(session, it, owner, epoch)
             }
         }
+    }
+
+    fun loadMoreOrders(): JSONArray = synchronized(orderPagingLock) {
+        val owner = ownerDigest()
+        val currentEpoch = epoch()
+        val cursor = JSONArray(dao.cached("order_pages")?.json ?: "[]").optJSONObject(0)
+        if (cursor?.optBoolean("has_more", false) != true)
+            return@synchronized JSONArray(dao.cached("orders")?.json ?: "[]")
+        val page = cursor.getInt("next_page")
+        val next = readSession().use { it.displayOrderPage(page) }
+        synchronized(this) {
+            check(epoch() == currentEpoch && ownerDigest() == owner) { "AUTHORIZATION_CHANGED" }
+            val cached = dao.cached("orders") ?: return@synchronized JSONArray()
+            val rows = JSONArray(cached.json)
+            val seen = (0 until rows.length()).map { rows.getJSONObject(it).getString("order_id") }.toMutableSet()
+            var added = 0
+            for (i in 0 until next.length()) {
+                val row = next.getJSONObject(i)
+                if (seen.add(row.getString("order_id"))) { rows.put(row); added++ }
+            }
+            cached.json = rows.toString()
+            dao.cache(cached)
+            cache("order_pages", JSONArray().put(JSONObject().put("next_page", page + 1)
+                .put("has_more", page < 100 && next.length() >= 10 && added > 0)))
+            rows
+        }
+    }
+
+    fun orderTimes(ids: List<String>): JSONArray {
+        require(ids.isNotEmpty() && ids.size <= 10) { "INVALID_ORDER_BATCH" }
+        val owner = ownerDigest()
+        val currentEpoch = epoch()
+        val result = readSession().use { it.orderTimes(ids.distinct()) }
+        synchronized(this) {
+            check(epoch() == currentEpoch && ownerDigest() == owner) { "AUTHORIZATION_CHANGED" }
+            val cached = dao.cached("orders") ?: return result
+            val rows = JSONArray(cached.json)
+            val times = (0 until result.length()).mapNotNull { index ->
+                val row = result.getJSONObject(index)
+                row.optJSONArray("booking_times")?.let { row.getString("order_id") to it }
+            }.toMap()
+            for (index in 0 until rows.length()) {
+                val row = rows.getJSONObject(index)
+                times[row.optString("order_id")]?.let { row.put("booking_times", it) }
+            }
+            // Preserve the last complete order sync timestamp: only time summaries changed.
+            cached.json = rows.toString()
+            dao.cache(cached)
+        }
+        return result
     }
 
     @Synchronized
@@ -390,18 +463,41 @@ internal constructor(
         }
     }
 
-    fun syncCatalog(): JSONArray {
+    fun syncCatalog(): JSONArray = syncCatalog(false, null, null)
+
+    private fun syncCatalog(forceDetails: Boolean, expectedOwner: String?, expectedEpoch: Long?): JSONArray {
         val owner = ownerDigest()
         val epoch = epoch()
+        check((expectedOwner == null || owner == expectedOwner) &&
+            (expectedEpoch == null || epoch == expectedEpoch)) { "AUTHORIZATION_CHANGED" }
         return readSession().use { session ->
-            val stadiumsData = try {
-                session.stadiumList()
-            } catch (e: Exception) {
-                null
-            }
-            val stadiumList = stadiumsData?.optJSONArray("stadium")
+            val stadiumsData = session.stadiumList()
+            val stadiumList = stadiumsData.optJSONArray("stadium")
             val targets = mutableListOf<JSONObject>()
             val seenKeys = mutableSetOf<String>()
+            val checked = mutableMapOf<String, Long>()
+            val oldCatalog = dao.cached("venues")
+            val oldRows = JSONArray(oldCatalog?.json ?: "[]")
+            val oldByStadium = (0 until oldRows.length()).map { oldRows.getJSONObject(it) }
+                .groupBy { it.optString("stadium_id") }
+            val refreshNeeded = java.util.concurrent.atomic.AtomicBoolean(false)
+
+            fun savedDetails(id: String, name: String): JSONObject? {
+                if (forceDetails) return null
+                val rows = oldByStadium[id]?.filter { it.optString("stadium_name") == name } ?: return null
+                val stamp = rows.minOfOrNull { it.optLong("_catalog_verified_at", 0) } ?: return null
+                if (stamp > System.currentTimeMillis() || (stamp <= 0 && (oldCatalog?.updatedAt ?: 0) <= 0)) return null
+                // Older app catalogs remain usable while their mapping is refreshed once.
+                // They are never used to skip the live preparation/validation for a chosen slot.
+                if (stamp <= 0 || System.currentTimeMillis() - stamp >= 300_000L) refreshNeeded.set(true)
+                val projects = rows.groupBy { it.getString("category_id") + ":" + it.getString("project_name") }
+                return JSONObject().put("name", name).put("_catalog_verified_at", stamp)
+                    .put("venue", JSONArray(projects.values.map { group ->
+                        JSONObject().put("name", group.first().getString("project_name"))
+                            .put("category_id", group.first().getString("category_id"))
+                            .put("list", JSONArray(group.map { JSONObject().put("venue_id", it.getString("venue_id")) }))
+                    }))
+            }
 
             fun addTarget(stadiumId: String, venueId: String, categoryId: String, stadiumName: String, projectName: String) {
                 val key = "${stadiumId}_${venueId}_${categoryId}"
@@ -413,6 +509,7 @@ internal constructor(
                         .put("category_id", categoryId)
                         .put("stadium_name", stadiumName)
                         .put("project_name", projectName)
+                        .put("_catalog_verified_at", checked[stadiumId] ?: 0L)
                         .put("date", nowDate().toString())
                 )
             }
@@ -428,9 +525,13 @@ internal constructor(
                 val detailsByIndex = ReadBatch.run((0 until stadiumList.length()).map { index ->
                     java.util.concurrent.Callable {
                         try {
-                            (if (isolated) readSession() else session.forkReadOnly()).use {
-                                it.stadiumDetails(stadiumList.getJSONObject(index).getString("id"))
-                            }
+                            val stadium = stadiumList.getJSONObject(index)
+                            savedDetails(stadium.getString("id"), stadium.getString("name")) ?:
+                                (if (isolated) readSession() else session.forkReadOnly()).use {
+                                    (if (forceDetails && !isolated) it.refreshReadStadiumDetails(stadium.getString("id"))
+                                    else it.stadiumDetails(stadium.getString("id")))
+                                        .put("_catalog_verified_at", System.currentTimeMillis())
+                                }
                         } catch (_: Exception) { null }
                     }
                 })
@@ -440,6 +541,7 @@ internal constructor(
                     val sName = st.optString("name")
                     try {
                         val details = detailsByIndex[i] ?: error("CATALOG_DETAILS_UNAVAILABLE")
+                        checked[sId] = details.optLong("_catalog_verified_at", 0)
                         val venues = details.optJSONArray("venue")
                         if (venues != null && venues.length() > 0) {
                             for (j in 0 until venues.length()) {
@@ -472,23 +574,20 @@ internal constructor(
 
             val result = JSONArray()
             val merged = mergeCatalog(JSONArray(targets), defaultVenuesArray())
-            val inventories = ReadBatch.run((0 until merged.length()).map { index ->
-                java.util.concurrent.Callable {
-                val target = merged.getJSONObject(index)
-                val inventory = try {
-                    (if (isolated) readSession() else session.forkReadOnly()).use { it.inventoryForQuery(target) }
-                } catch (e: Exception) {
-                    JSONObject()
-                        .put("is_can_choose", 0)
-                        .put("is_can_choose_tips", "暂不支持预约或未开放")
-                        .put("time_slot_list", JSONArray())
-                }
-                val resolved = inventory.optJSONObject("resolved_target") ?: target
-                JSONObject(resolved.toString()).put("inventory", inventory)
-                }
-            })
-            for (inventory in inventories) result.put(inventory)
+            // The home list shows venue metadata only. Query live inventory for the user's
+            // chosen venue/date instead of blocking on unused quotas for every venue today.
+            for (index in 0 until merged.length()) result.put(merged.getJSONObject(index))
             cacheCurrent("venues", result, owner, epoch)
+            if (!forceDetails && !isolated && refreshNeeded.get()) {
+                val start = synchronized(this) {
+                    if (catalogRefreshing) false else { catalogRefreshing = true; true }
+                }
+                if (start) catalogRefreshWorker.execute {
+                    try { syncCatalog(true, owner, epoch) } catch (_: Exception) {
+                        // Keep the last verified directory; chosen-date queries always prepare live venue context.
+                    } finally { synchronized(this) { catalogRefreshing = false } }
+                }
+            }
             result
         }
     }
@@ -749,8 +848,11 @@ internal constructor(
         if (task.state != "PENDING") return
         if (task.prepareAt > System.currentTimeMillis() + 1000) return
         val monitoring = MonitorRules.enabled(JSONObject(task.target))
-        val claim = JSONObject().put("claim", UUID.randomUUID().toString()).also {
+        val previousRetry = JSONObject(task.receipt).optJSONObject("retry") ?: JSONObject()
+        val firstAttempt = if (monitoring) 1 else previousRetry.optInt("attempts", 0).coerceIn(0, BookingRetryPolicy.MAX_ATTEMPTS) + 1
+        var claim = JSONObject().put("claim", UUID.randomUUID().toString()).also {
             if (monitoring) JSONObject(task.receipt).optJSONObject("monitor")?.let { previous -> it.put("monitor", previous) }
+            else it.put("retry", previousRetry)
         }.toString()
         synchronized(this) {
             if (!enabled) return
@@ -763,10 +865,38 @@ internal constructor(
         }
         var sent = false
         var phase = "CHECK_PLAN"
+        if (firstAttempt > BookingRetryPolicy.MAX_ATTEMPTS) {
+            synchronized(this) { finish(task, "FAILED", "预约未完成：已用完10次尝试", JSONObject(claim)) }
+            return
+        }
+        for (attempt in firstAttempt..(if (monitoring) 1 else BookingRetryPolicy.MAX_ATTEMPTS)) {
         try {
+            if (!monitoring) {
+                synchronized(this) {
+                    val receipt = JSONObject(claim).put("retry", JSONObject(claim).getJSONObject("retry")
+                        .put("attempts", attempt).put("max_attempts", BookingRetryPolicy.MAX_ATTEMPTS))
+                    val updated = receipt.toString()
+                    if (dao.updateClaim(id, claim, updated, "正在尝试预约（第${attempt}/10次）", System.currentTimeMillis()) != 1) return
+                    claim = updated
+                    task.receipt = updated
+                }
+                if (attempt > firstAttempt) {
+                    val resumeAt = System.currentTimeMillis() + BookingRetryPolicy.DELAY_MS
+                    while (System.currentTimeMillis() < resumeAt) {
+                        stillAllowed(task)
+                        Thread.sleep(minOf(250L, resumeAt - System.currentTimeMillis()).coerceAtLeast(1))
+                    }
+                }
+            }
             stillAllowed(task)
             schedule() // Arm recovery before any slow school request, even after a cold alarm wake.
-            if (monitoring) {
+            val retryingNoVacancy = !monitoring && JSONObject(claim).optJSONObject("retry")
+                ?.optJSONObject("last_failure")?.optString("code") == "NO_AVAILABLE_TARGET"
+            if (monitoring || retryingNoVacancy) {
+                while (!monitoring && System.currentTimeMillis() < task.runAt) {
+                    stillAllowed(task)
+                    Thread.sleep(minOf(250L, task.runAt - System.currentTimeMillis()).coerceAtLeast(1))
+                }
                 check(blockingTasks(task).isEmpty()) { "PENDING_RECONCILIATION" }
                 phase = "READ_INVENTORY"
                 val available = readSession().use { school ->
@@ -780,7 +910,10 @@ internal constructor(
                         }
                     }
                 }
-                if (!available && deferMonitor(task, claim, "NO_AVAILABLE_TARGET")) return
+                if (!available) {
+                    if (monitoring && deferMonitor(task, claim, "NO_AVAILABLE_TARGET")) return
+                    error("NO_AVAILABLE_TARGET")
+                }
                 stillAllowed(task)
             }
             phase = "VERIFY_AUTHORIZATION"
@@ -854,6 +987,7 @@ internal constructor(
                 stillAllowed(task)
                 val receipt =
                     JSONObject()
+                        .also { if (!monitoring) it.put("retry", JSONObject(claim).getJSONObject("retry")) }
                         .put("detail", selected)
                         .put("range", range)
                         .put(
@@ -886,12 +1020,45 @@ internal constructor(
             }
             phase = "CHECK_RESULT"
             reconcile(task)
+            return
         } catch (e: Exception) {
-            if (monitoring && !sent && System.currentTimeMillis() >= task.deadline) {
+            if (!monitoring && BookingRetryPolicy.retry(e, sent, attempt, System.currentTimeMillis(), task.deadline)) {
+                val continuing = synchronized(this) {
+                    val retry = JSONObject(claim).getJSONObject("retry")
+                    val history = retry.optJSONArray("failures") ?: JSONArray()
+                    history.put(ExecutionFailure.diagnostic(e, phase).put("attempt", attempt)
+                        .put("at", System.currentTimeMillis()))
+                    val receipt = JSONObject(claim).put("retry", retry.put("failures", history)
+                        .put("last_failure", ExecutionFailure.diagnostic(e, phase)))
+                    val updated = receipt.toString()
+                    if (enabled && dao.plan(task.planId)?.enabled == true &&
+                        dao.updateClaim(id, claim, updated,
+                            "第${attempt}/10次未完成：${ExecutionFailure.description(e, phase)}；稍后继续尝试",
+                            System.currentTimeMillis()) == 1) {
+                        claim = updated
+                        task.receipt = updated
+                        true
+                    } else false
+                }
+                if (continuing) continue
+            }
+            if (!sent && System.currentTimeMillis() >= task.deadline) {
                 synchronized(this) {
                     val current = dao.task(id)
-                    if (current?.state == "CLAIMED" && current.receipt == claim)
-                        finish(task, "EXPIRED", "监控已结束，未预约到名额")
+                    if (current?.state == "CLAIMED" && current.receipt == claim) {
+                        val causeCode = if (ExecutionFailure.code(e) == "EXECUTION_STOPPED")
+                            JSONObject(claim).optJSONObject("retry")?.optJSONObject("last_failure")?.optString("code")
+                        else ExecutionFailure.code(e)
+                        val cause = when (causeCode) {
+                            "NO_AVAILABLE_TARGET" -> "学校未返回符合开放状态且有余量的候选时段"
+                            "NETWORK_TIMEOUT" -> "学校网络请求超时"
+                            "NETWORK_UNAVAILABLE" -> "无法连接学校服务"
+                            else -> causeCode ?: "执行窗口结束"
+                        }
+                        finish(task, "EXPIRED", if (monitoring) "监控已结束，未预约到名额"
+                            else "执行窗口已结束，未预约成功（已尝试${attempt}/10次）。最后原因：" +
+                                cause, JSONObject(claim).put("failure", ExecutionFailure.diagnostic(e, phase)))
+                    }
                 }
                 return
             }
@@ -915,12 +1082,15 @@ internal constructor(
                     finish(
                         task,
                         if (stopped) "CANCELLED" else "FAILED",
-                        if (stopped) "计划已暂停" else "预约未完成：${rejection ?: ExecutionFailure.description(e, phase)}",
+                        if (stopped) "计划已暂停" else "预约未完成：${rejection ?: ExecutionFailure.description(e, phase)}" +
+                            if (monitoring) "" else "（已尝试${attempt}/10次）",
                         receipt,
                     )
                 }
             }
             if (sent) reconcile(task)
+            return
+        }
         }
     }
 
@@ -984,19 +1154,25 @@ internal constructor(
     }
 
     fun reconcile(task: LocalDatabase.Task) {
-        try {
-            for (attempt in 0..2) {
-                if (attempt > 0) Thread.sleep(if (attempt == 1) 1500L else 3000L)
+        for (attempt in 1..BookingRetryPolicy.MAX_ATTEMPTS) {
+            try {
+                if (attempt > 1) Thread.sleep(BookingRetryPolicy.DELAY_MS)
                 val current = synchronized(this) { dao.task(task.id) } ?: return
                 if (current.state !in setOf("SENT", "UNKNOWN")) return
                 val result = lookupTask(task.id, false, true)
                 if (result.getString("state") != "UNKNOWN") return
-            }
-        } catch (_: Exception) {
-            synchronized(this) {
-                val current = dao.task(task.id) ?: return
-                if (current.state in setOf("SENT", "UNKNOWN"))
-                    finish(current, "UNKNOWN", "查单未完成，请联网或更新授权后重试；不会重新提交")
+            } catch (error: Exception) {
+                val retry = BookingRetryPolicy.transientRead(error) && attempt < BookingRetryPolicy.MAX_ATTEMPTS
+                synchronized(this) {
+                    val current = dao.task(task.id) ?: return
+                    if (current.state !in setOf("SENT", "UNKNOWN")) return
+                    val receipt = JSONObject(current.receipt).put("lookup_failure",
+                        ExecutionFailure.diagnostic(error, "CHECK_RESULT").put("attempts", attempt))
+                    finish(current, "UNKNOWN", if (retry)
+                        "核对学校订单超时或暂未完成（第${attempt}/10次），稍后继续核对；不会重新提交"
+                        else "查单未完成（已尝试${attempt}/10次），请联网或更新授权后重试；不会重新提交", receipt)
+                }
+                if (!retry) return
             }
         }
     }

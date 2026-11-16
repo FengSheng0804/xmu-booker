@@ -40,6 +40,56 @@ void main() {
         isFalse);
   });
 
+  test('explicitly full counts win over unavailable status and opening flags', () {
+    for (final status in ['available', 'locked', 'full', 'unavailable']) {
+      final data = row([slot(status: status, used: 10)]);
+      expect(SlotAvailability.from(data).reason, '已约满');
+      expect(SlotAvailability.from({
+        ...data, 'is_can_choose': 0, 'is_can_choose_tips': '未开放预约',
+      }).reason, '已约满');
+    }
+    expect(SlotAvailability.from({
+      ...row([slot(status: 'locked', used: 11)]), 'status': 'locked',
+    }).reason, '已约满');
+    expect(SlotAvailability.from(row([
+      {'status': 'locked', 'selected': '10', 'capacity': '10'},
+      {'status': 'locked', 'selected': '20', 'capacity': '20'},
+    ])).reason, '已约满');
+  });
+
+  test('closed empty unknown or other-date capacity does not imply full', () {
+    for (final data in [
+      row([slot(status: 'locked', used: 0)]),
+      {...row([slot(status: 'locked', used: 0)]), 'personal_num': 0},
+      row([{'status': 'locked'}]),
+      row([{'status': 'locked', 'selected': 10, 'date': '2026-11-21'}]),
+      row([]),
+      row([slot(status: 'locked', used: 10), slot(status: 'locked', used: 0)]),
+    ]) {
+      expect(SlotAvailability.from(data).reason, '未开放预约');
+    }
+    expect(SlotAvailability.from(row([
+      slot(status: 'locked', used: 10), slot(used: 1),
+    ])).available, isTrue);
+  });
+
+  testWidgets('future full locked slot displays sold-out planning label', (tester) async {
+    final availability = SlotAvailability.from({
+      ...row([slot(status: 'locked', used: 10)]),
+      'is_can_choose': 0, 'is_can_choose_tips': '未开放预约',
+    });
+    var taps = 0;
+    await tester.pumpWidget(MaterialApp(home: Scaffold(body: SlotOption(
+      range: '09:00-10:00', availability: availability, allowPlanning: true,
+      priority: null, busy: false, onToggle: () => taps++,
+    ))));
+    expect(find.text('09:00-10:00（可预设，当前已约满）'), findsOneWidget);
+    expect(find.textContaining('当前未开放预约'), findsNothing);
+    expect(availability.available, isFalse);
+    await tester.tap(find.byKey(const ValueKey('slot-button-09:00-10:00')));
+    expect(taps, 1);
+  });
+
   test('November 13 swimming sessions with school prices remain bookable', () {
     for (final range in ['12:00-14:00', '18:30-21:00']) {
       final result = SlotAvailability.from({

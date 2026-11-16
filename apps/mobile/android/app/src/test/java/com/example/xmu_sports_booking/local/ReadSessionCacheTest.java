@@ -5,11 +5,13 @@ import static org.junit.Assert.*;
 
 public class ReadSessionCacheTest {
   @Test public void reuseNeverExtendsTheOriginalVerificationLease() {
-    ReadSessionCache<String> cache = new ReadSessionCache<>(60000);
-    cache.put("authorization-v1", "verified-session", 1000);
-    assertEquals("verified-session", cache.get("authorization-v1", 2000));
-    assertEquals("verified-session", cache.get("authorization-v1", 60999));
-    assertNull(cache.get("authorization-v1", 61000));
+    for (long ttl : new long[]{5000, 60000, 300000}) {
+      ReadSessionCache<String> cache = new ReadSessionCache<>(ttl);
+      cache.put("authorization-v1", "verified-session", 1000);
+      assertEquals("verified-session", cache.get("authorization-v1", 2000));
+      assertEquals("verified-session", cache.get("authorization-v1", 1000 + ttl - 1));
+      assertNull(cache.get("authorization-v1", 1000 + ttl));
+    }
   }
   @Test public void authorizationReplacementDeletionAndClockRollbackInvalidate() {
     ReadSessionCache<String> cache = new ReadSessionCache<>(60000);

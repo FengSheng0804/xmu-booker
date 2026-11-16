@@ -153,6 +153,10 @@ public abstract class LocalDatabase extends RoomDatabase {
             + " state='CLAIMED' AND receipt=:claim")
     int markSent(String id, String receipt, long now, String claim);
 
+    @Query("UPDATE tasks SET receipt=:receipt, reason=:reason, updatedAt=:now"
+        + " WHERE id=:id AND state='CLAIMED' AND receipt=:claim")
+    int updateClaim(String id, String claim, String receipt, String reason, long now);
+
     @Query("UPDATE tasks SET state='PENDING', prepareAt=:nextAt, receipt=:receipt, reason=:reason, updatedAt=:now"
         + " WHERE id=:id AND state='CLAIMED' AND receipt=:claim")
     int deferMonitor(String id, String claim, long nextAt, String receipt, String reason, long now);

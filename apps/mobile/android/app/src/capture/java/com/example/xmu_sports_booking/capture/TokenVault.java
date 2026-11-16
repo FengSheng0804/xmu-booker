@@ -43,7 +43,7 @@ public final class TokenVault {
       android.content.SharedPreferences prefs =
           context.getSharedPreferences("own_sports_token", Context.MODE_PRIVATE);
       long version = prefs.getLong("authorization_version", 0) + 1;
-      if (!prefs.edit().putLong("authorization_version", version).commit())
+      if (!prefs.edit().putLong("authorization_version", version).remove("verified_read_session").commit())
         throw new Exception("SAVE_FAILED");
       saveSecret(
           "sealed",
@@ -122,8 +122,23 @@ public final class TokenVault {
           .putLong("authorization_version", prefs.getLong("authorization_version", 0) + 1)
           .remove("sealed")
           .remove("expected_student")
+            .remove("verified_read_session")
           .commit()) throw new Exception("CLEAR_FAILED");
     }
+  }
+
+  /** A delayed read verification must not restore a memo after authorization was changed. */
+  public boolean saveReadSessionIfCurrent(String expected, JSONObject memo) throws Exception {
+    synchronized (TokenVault.class) {
+      if (expected == null || !expected.equals(loadSecret("sealed"))) return false;
+      saveSecret("verified_read_session", memo.toString());
+      return true;
+    }
+  }
+
+  public void clearReadSession() {
+    context.getSharedPreferences("own_sports_token", Context.MODE_PRIVATE)
+        .edit().remove("verified_read_session").commit();
   }
 
   public String loadSecret(String name) throws Exception {

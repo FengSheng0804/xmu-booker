@@ -257,6 +257,12 @@ public final class SportsProtocol {
     }
   }
 
+  /** Only for a native caller that validated an encrypted, authorization-bound short read memo. */
+  public static VerifiedSession resumeReadOnlySession(JSONObject currentRecord, String session) throws Exception {
+    if (session == null || !session.matches("[A-Za-z0-9,-]{1,128}")) throw new Exception("INVALID_READ_SESSION");
+    return new VerifiedSession(currentRecord, session, null);
+  }
+
   public static VerifiedSession verifySession(
       String query, String expected, java.util.function.Consumer<String> progress)
       throws Exception {

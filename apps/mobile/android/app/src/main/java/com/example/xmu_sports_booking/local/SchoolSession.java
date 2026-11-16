@@ -37,7 +37,30 @@ public final class SchoolSession implements AutoCloseable {
   private JSONArray firstOrders;
   private Map<String, JSONObject> stadiumDetailsCache = new java.util.concurrent.ConcurrentHashMap<>();
   private Map<String, JSONObject> ownedOrders = new java.util.concurrent.ConcurrentHashMap<>();
-  private static final ReadSessionCache<SportsProtocol.VerifiedSession> readSessions = new ReadSessionCache<>(60_000);
+  private static final class ReadContext {
+    final java.util.concurrent.locks.ReentrantLock lock = new java.util.concurrent.locks.ReentrantLock(true);
+    volatile String stadium;
+    final Map<String, Integer> orderPages = new java.util.concurrent.ConcurrentHashMap<>();
+    final Map<String, ReadSessionCache<JSONObject>> details = new java.util.concurrent.ConcurrentHashMap<>();
+    final Map<String, java.util.concurrent.FutureTask<JSONObject>> detailFlights = new java.util.concurrent.ConcurrentHashMap<>();
+  }
+  private ReadContext readContext = new ReadContext();
+  private static ReadContext sharedReadContext = new ReadContext();
+  private static final Map<String, java.util.concurrent.atomic.AtomicLong[]> readMetrics = new java.util.concurrent.ConcurrentHashMap<>();
+  private static void measureRead(String route, long started) {
+    java.util.concurrent.atomic.AtomicLong[] value = readMetrics.computeIfAbsent(route,
+        key -> new java.util.concurrent.atomic.AtomicLong[]{new java.util.concurrent.atomic.AtomicLong(), new java.util.concurrent.atomic.AtomicLong()});
+    value[0].incrementAndGet(); value[1].addAndGet(android.os.SystemClock.elapsedRealtime() - started);
+  }
+  /** Counts and elapsed times only; never URLs, parameters, identities or session material. */
+  public static JSONObject readMetrics() throws Exception {
+    JSONObject result = new JSONObject();
+    for (Map.Entry<String, java.util.concurrent.atomic.AtomicLong[]> entry : readMetrics.entrySet())
+      result.put(entry.getKey(), new JSONObject().put("calls", entry.getValue()[0].get()).put("ms", entry.getValue()[1].get()));
+    return result;
+  }
+  private static final ReadSessionCache<SportsProtocol.VerifiedSession> readSessions = new ReadSessionCache<>(ReadSessionMemo.TTL_MS);
+  private static Context readStorageContext;
   private static Map<String, JSONObject> readDetails = new java.util.concurrent.ConcurrentHashMap<>();
   private static Map<String, JSONObject> readOwnedOrders = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -45,6 +68,8 @@ public final class SchoolSession implements AutoCloseable {
     readSessions.clear();
     readDetails = new java.util.concurrent.ConcurrentHashMap<>();
     readOwnedOrders = new java.util.concurrent.ConcurrentHashMap<>();
+    sharedReadContext = new ReadContext();
+    if (readStorageContext != null) new TokenVault(readStorageContext).clearReadSession();
   }
 
   public interface Wire {
@@ -128,38 +153,68 @@ public final class SchoolSession implements AutoCloseable {
     require(saved != null, "AUTH_REQUIRED");
     JSONObject record = new JSONObject(saved), f = record.getJSONObject("fields");
     TreeMap<String, String> values = map(f);
-    JSONObject fresh = SportsProtocol.verifyAndRecord(encode(values), values.get("student_num"), stage -> {});
-    require(vault.replaceRecordIfCurrent(saved, fresh), "AUTHORIZATION_CHANGED");
-    return new SchoolSession(fresh, new HttpWire());
+    SportsProtocol.VerifiedSession verified = SportsProtocol.verifySession(encode(values), values.get("student_num"), stage -> {});
+    require(vault.replaceRecordIfCurrent(saved, verified.record), "AUTHORIZATION_CHANGED");
+    // This is a fresh booking verification, not the short-lived read-only memo.
+    // Keep its clean session and owner-checked first page instead of logging in again.
+    return new SchoolSession(verified.record, new HttpWire(), verified.session, verified.firstOrders, true);
   }
 
-  /** Read operations share a verified session for at most 60 seconds; booking always uses open(). */
+  /** Read operations share a verified session for at most five minutes; booking always uses open(). */
   public static synchronized SchoolSession openReadOnly(Context context) throws Exception {
+    readStorageContext = context.getApplicationContext();
     TokenVault vault = new TokenVault(context);
     String saved = vault.loadSecret("sealed");
-    if (saved == null) readSessions.clear();
+    if (saved == null) invalidateReadSession();
     require(saved != null, "AUTH_REQUIRED");
     long now = android.os.SystemClock.elapsedRealtime();
     SportsProtocol.VerifiedSession readSession = readSessions.get(saved, now);
+    int boot = -1;
+    try { boot = android.provider.Settings.Global.getInt(context.getContentResolver(), "boot_count", -1); }
+    catch (RuntimeException unavailable) { /* Without a boot identity, only the process cache is used. */ }
+    if (readSession == null) {
+      readDetails = new java.util.concurrent.ConcurrentHashMap<>();
+      readOwnedOrders = new java.util.concurrent.ConcurrentHashMap<>();
+      sharedReadContext = new ReadContext();
+      try {
+        String encrypted = vault.loadSecret("verified_read_session");
+        JSONObject memo = encrypted == null ? null : new JSONObject(encrypted);
+        if (ReadSessionMemo.valid(memo, ReadSessionMemo.fingerprint(saved), System.currentTimeMillis(), now, boot)) {
+          readSession = SportsProtocol.resumeReadOnlySession(new JSONObject(saved), memo.getString("session"));
+          readSessions.put(saved, readSession, memo.getLong("verified_elapsed"));
+        } else vault.clearReadSession();
+      } catch (Exception invalidMemo) { vault.clearReadSession(); }
+    }
     boolean fresh = readSession == null;
     if (fresh) {
       readDetails = new java.util.concurrent.ConcurrentHashMap<>();
       readOwnedOrders = new java.util.concurrent.ConcurrentHashMap<>();
+      sharedReadContext = new ReadContext();
       JSONObject fields = new JSONObject(saved).getJSONObject("fields");
-      SportsProtocol.VerifiedSession verified = SportsProtocol.verifySession(
-          encode(map(fields)), fields.getString("student_num"), stage -> {});
+      long started = android.os.SystemClock.elapsedRealtime();
+      SportsProtocol.VerifiedSession verified;
+      try { verified = SportsProtocol.verifySession(encode(map(fields)), fields.getString("student_num"), stage -> {}); }
+      finally { measureRead("verify_session", started); }
       require(vault.replaceRecordIfCurrent(saved, verified.record), "AUTHORIZATION_CHANGED");
       String updated = vault.loadSecret("sealed");
       require(updated != null && new JSONObject(updated).optLong("authorization_version", 0) ==
           new JSONObject(saved).optLong("authorization_version", 0), "AUTHORIZATION_CHANGED");
       readSession = verified;
-      readSessions.put(updated, verified, android.os.SystemClock.elapsedRealtime());
+      long issuedElapsed = android.os.SystemClock.elapsedRealtime();
+      readSessions.put(updated, verified, issuedElapsed);
+      if (boot >= 0) {
+        JSONObject memo = new JSONObject().put("session", verified.session)
+            .put("authorization_fingerprint", ReadSessionMemo.fingerprint(updated)).put("boot_count", boot)
+            .put("verified_wall", System.currentTimeMillis()).put("verified_elapsed", issuedElapsed);
+        require(vault.saveReadSessionIfCurrent(updated, memo), "AUTHORIZATION_CHANGED");
+      }
     }
     SchoolSession result = new SchoolSession(readSession.record, new HttpWire(), readSession.session,
         fresh ? readSession.firstOrders : null, true);
     result.readOnly = true;
     result.stadiumDetailsCache = readDetails;
     result.ownedOrders = readOwnedOrders;
+    result.readContext = sharedReadContext;
     return result;
   }
 
@@ -171,6 +226,7 @@ public final class SchoolSession implements AutoCloseable {
     result.readOnly = true;
     result.stadiumDetailsCache = stadiumDetailsCache;
     result.ownedOrders = ownedOrders;
+    result.readContext = readContext;
     return result;
   }
 
@@ -245,18 +301,38 @@ public final class SchoolSession implements AutoCloseable {
   }
 
   private Reply call(String route, Map<String, String> values, boolean image) throws Exception {
+    // Only these two APIs mutate/use the PHP stadium context. Orders and the
+    // directory list were verified not to change it, and must not wait behind scans.
+    if (!readOnly || (!route.endsWith("getStadiumDetails") && !route.endsWith("getInterval")))
+      return callInContext(route, values, image);
+    readContext.lock.lock();
+    try { return callInContext(route, values, image); }
+    finally { readContext.lock.unlock(); }
+  }
+
+  private Reply callInContext(String route, Map<String, String> values, boolean image) throws Exception {
     require(ROUTES.contains(route), "ROUTE_REFUSED");
     require(!readOnly || (!image && !route.endsWith("addOrder") && !route.endsWith("chooseVerify")
         && !route.endsWith("checklogin") && !route.endsWith("captcha")), "READ_ROUTE_REFUSED");
-    Reply r = wire.call(route, values, cookie, referer, image);
+    Reply r;
+    long started = readOnly ? android.os.SystemClock.elapsedRealtime() : 0;
+    try { r = wire.call(route, values, cookie, referer, image); }
+    finally { if (readOnly) measureRead(route.substring(route.lastIndexOf('/') + 1), started); }
     if (r.session != null) {
+      if (readOnly && !cookie.isEmpty() && !cookie.equals(r.session)) {
+        readContext.stadium = null;
+        invalidateReadSession();
+      }
       require(cookie.isEmpty() || cookie.equals(r.session), "SESSION_CHANGED");
       cookie = r.session;
     }
     if (!image && (r.json == null || r.json.optInt("status", -1) != 1)) {
-      if (readOnly) invalidateReadSession();
+      if (readOnly) { readContext.stadium = null; invalidateReadSession(); }
       throw new RejectedException(routeStage(route),
           r.json == null ? -1 : r.json.optInt("status", -1), rejectionMessage(r.json));
+    }
+    if (readOnly) {
+      if (route.endsWith("getStadiumDetails")) readContext.stadium = values.get("id");
     }
     return r;
   }
@@ -273,6 +349,73 @@ public final class SchoolSession implements AutoCloseable {
 
   public JSONArray orders(boolean expand) throws Exception {
     return orders(expand, null);
+  }
+
+  /** UI pagination only. Booking baselines and reconciliation still use the complete orders(). */
+  public JSONArray displayOrderPage(int page) throws Exception {
+    require(page >= 1 && page <= 100, "INVALID_ORDER_PAGE");
+    JSONArray rows;
+    if (page == 1 && firstOrders != null) { rows = firstOrders; firstOrders = null; }
+    else rows = read("/index/stadium/mySubscribe", Map.of("p", Integer.toString(page))).getJSONArray("data");
+    for (int i = 0; i < rows.length(); i++) {
+      JSONObject row = rows.getJSONObject(i);
+      require(fields.get("uid").equals(row.optString("uid")), "OWNER_MISMATCH");
+      String id = row.optString("order_id");
+      require(!id.isBlank() && id.length() <= 128, "ORDER_ID_INVALID");
+      if (readOnly) rememberOrder(row, page);
+      if (!row.has("detail")) row.put("detail", new JSONArray());
+    }
+    return rows;
+  }
+
+  private void rememberOrder(JSONObject row, int page) throws Exception {
+    String id = row.getString("order_id");
+    JSONObject prior = ownedOrders.put(id, new JSONObject(row.toString()));
+    readContext.orderPages.put(id, page);
+    if (prior != null && (!prior.optString("audit_status").equals(row.optString("audit_status"))
+        || !prior.optString("audit_status_text").equals(row.optString("audit_status_text"))))
+      readContext.details.remove(id);
+  }
+
+  private JSONObject cachedReadDetail(String id) throws Exception {
+    ReadSessionCache<JSONObject> cache = readContext.details.get(id);
+    JSONObject value = cache == null ? null : cache.get(id, android.os.SystemClock.elapsedRealtime());
+    return value == null ? null : new JSONObject(value.toString());
+  }
+
+  /** Short process-only memo; QR callers additionally refresh live list status before reuse. */
+  private JSONObject readOrderDetail(String id, boolean allowCached) throws Exception {
+    if (!readOnly) return read("/index/stadium/orderDetails", Map.of("order_id", id, "order_num", "")).getJSONObject("data");
+    JSONObject cached = allowCached ? cachedReadDetail(id) : null;
+    if (cached != null) return cached;
+    java.util.concurrent.FutureTask<JSONObject> created = new java.util.concurrent.FutureTask<>(() -> {
+      JSONObject raw = read("/index/stadium/orderDetails", Map.of("order_id", id, "order_num", "")).getJSONObject("data");
+      require(id.equals(raw.optString("order_id")), "ORDER_DETAILS_IDENTITY_MISMATCH");
+      require(!raw.has("uid") || fields.get("uid").equals(raw.optString("uid")), "OWNER_MISMATCH");
+      JSONObject detail = new JSONObject();
+      for (String key : new String[]{"uid", "order_id", "stadium_name", "project_name", "qrcode"})
+        if (raw.has(key)) detail.put(key, raw.get(key));
+      JSONArray source = raw.optJSONArray("details"), rows = new JSONArray();
+      if (source != null) for (int i = 0; i < source.length(); i++) {
+        JSONObject row = new JSONObject(), original = source.getJSONObject(i);
+        for (String key : new String[]{"details_id", "date", "interval_time", "status", "area_id", "area_name"})
+          if (original.has(key)) row.put(key, original.get(key));
+        rows.put(row);
+      }
+      detail.put("details", rows);
+      ReadSessionCache<JSONObject> memo = new ReadSessionCache<>(5000);
+      memo.put(id, detail, android.os.SystemClock.elapsedRealtime());
+      if (readContext.details.size() >= 32) readContext.details.clear();
+      readContext.details.put(id, memo);
+      return detail;
+    });
+    java.util.concurrent.FutureTask<JSONObject> flight = readContext.detailFlights.putIfAbsent(id, created);
+    if (flight == null) { flight = created; created.run(); }
+    try { return new JSONObject(flight.get().toString()); }
+    catch (java.util.concurrent.ExecutionException e) {
+      if (e.getCause() instanceof Exception) throw (Exception) e.getCause();
+      throw e;
+    } finally { readContext.detailFlights.remove(id, flight); }
   }
 
   private static final class OrderPage {
@@ -311,7 +454,7 @@ public final class SchoolSession implements AutoCloseable {
         require(fields.get("uid").equals(row.optString("uid")), "OWNER_MISMATCH");
         String id = row.optString("order_id");
         require(!id.isEmpty() && id.length() <= 256, "ORDER_ID_INVALID");
-        if (readOnly) ownedOrders.put(id, new JSONObject(row.toString()));
+        if (readOnly) rememberOrder(row, page);
         if (!seen.add(id)) {
           overlap = true;
           break;
@@ -416,7 +559,18 @@ public final class SchoolSession implements AutoCloseable {
   }
 
   private JSONObject inventory(JSONObject target, boolean repairLegacy) throws Exception {
-    JSONObject details = stadiumDetails(target.getString("stadium_id"));
+    if (!readOnly) return inventoryInContext(target, repairLegacy);
+    readContext.lock.lock();
+    try { return inventoryInContext(target, repairLegacy); }
+    finally { readContext.lock.unlock(); }
+  }
+
+  private JSONObject inventoryInContext(JSONObject target, boolean repairLegacy) throws Exception {
+    String stadium = target.getString("stadium_id");
+    // getStadiumDetails changes PHP session state. Cached metadata alone does not
+    // prepare a different stadium; keep preparation + getInterval indivisible.
+    JSONObject details = readOnly && !stadium.equals(readContext.stadium)
+        ? freshStadiumDetails(stadium) : stadiumDetails(stadium);
     String detailsName = details.optString("name", "").trim();
     String targetName = target.optString("stadium_name", "").trim();
     require(
@@ -446,10 +600,20 @@ public final class SchoolSession implements AutoCloseable {
   public JSONObject stadiumDetails(String id) throws Exception {
     JSONObject cached = stadiumDetailsCache.get(id);
     if (cached == null) {
-      cached = read("/index/Stadium/getStadiumDetails", Map.of("id", id)).getJSONObject("data");
-      stadiumDetailsCache.put(id, new JSONObject(cached.toString()));
+      cached = freshStadiumDetails(id);
     }
     return new JSONObject(cached.toString());
+  }
+
+  private JSONObject freshStadiumDetails(String id) throws Exception {
+    JSONObject value = read("/index/Stadium/getStadiumDetails", Map.of("id", id)).getJSONObject("data");
+    stadiumDetailsCache.put(id, new JSONObject(value.toString()));
+    return new JSONObject(value.toString());
+  }
+
+  public JSONObject refreshReadStadiumDetails(String id) throws Exception {
+    require(readOnly, "READ_ROUTE_REFUSED");
+    return freshStadiumDetails(id);
   }
 
   public void initializeHome() throws Exception {
@@ -669,7 +833,38 @@ public final class SchoolSession implements AutoCloseable {
     return entryPasses(detail, target, receipt);
   }
 
-  /** Use owner-verified list membership within the 60-second lease; always refresh QR/status details. */
+  /** Read only appointment dates/ranges, including cancelled and completed orders. */
+  public JSONArray orderTimes(List<String> ids) throws Exception {
+    require(readOnly && ids != null && !ids.isEmpty() && ids.size() <= 10, "INVALID_ORDER_BATCH");
+    for (String id : ids) require(id != null && !id.isBlank() && id.length() <= 128, "ORDER_ID_INVALID");
+    // If the lease changed, scan once for this batch rather than once per order.
+    if (ids.stream().anyMatch(id -> !ownedOrders.containsKey(id))) orders(false);
+    List<java.util.concurrent.Callable<JSONObject>> calls = new ArrayList<>();
+    for (String id : ids) calls.add(() -> {
+      JSONObject owned = ownedOrders.get(id);
+      require(owned != null && fields.get("uid").equals(owned.optString("uid")), "OWNER_MISMATCH");
+      try (SchoolSession reader = forkReadOnly()) {
+        JSONObject detail = reader.readOrderDetail(id, true);
+        require(id.equals(detail.optString("order_id")), "ORDER_DETAILS_IDENTITY_MISMATCH");
+        require(!detail.has("uid") || fields.get("uid").equals(detail.optString("uid")), "OWNER_MISMATCH");
+        JSONArray rows = detail.optJSONArray("details"), times = new JSONArray();
+        Set<String> seen = new HashSet<>();
+        if (rows != null) for (int i = 0; i < rows.length(); i++) {
+          JSONObject row = rows.getJSONObject(i);
+          String date = row.optString("date"), range = normalizedRange(row.optString("interval_time"));
+          if (!date.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}") || range.isEmpty()) continue;
+          if (seen.add(date + "|" + range)) times.put(new JSONObject().put("date", date).put("interval_time", range));
+        }
+        return new JSONObject().put("order_id", id).put("booking_times", times);
+      } catch (RejectedException | IOException unavailable) {
+        // One deleted/unavailable order or network failure must not hide other orders' times.
+        return new JSONObject().put("order_id", id).put("time_error", "ORDER_TIME_UNAVAILABLE");
+      }
+    });
+    return new JSONArray(ReadBatch.run(calls));
+  }
+
+  /** Use owner-verified list membership within the read lease; always refresh QR/status details. */
   public JSONObject orderEntryPass(String id) throws Exception {
     require(id != null && !id.isBlank() && id.length() <= 128, "ENTRY_PASS_UNAVAILABLE");
     JSONObject owned = readOnly ? ownedOrders.get(id) : null;
@@ -679,8 +874,26 @@ public final class SchoolSession implements AutoCloseable {
         if (id.equals(orders.getJSONObject(i).optString("order_id"))) owned = orders.getJSONObject(i);
     }
     require(owned != null && fields.get("uid").equals(owned.optString("uid")), "OWNER_MISMATCH");
-    JSONObject detail = read("/index/stadium/orderDetails", Map.of("order_id", id, "order_num", ""))
-        .getJSONObject("data");
+    JSONObject detail = null;
+    if (readOnly && cachedReadDetail(id) != null) {
+      Integer page = readContext.orderPages.get(id);
+      if (page != null) {
+        JSONArray fresh = displayOrderPage(page);
+        JSONObject current = null;
+        for (int i = 0; i < fresh.length(); i++)
+          if (id.equals(fresh.getJSONObject(i).optString("order_id"))) current = fresh.getJSONObject(i);
+        if (current == null) {
+          JSONArray scan = orders(false, id);
+          for (int i = 0; i < scan.length(); i++)
+            if (id.equals(scan.getJSONObject(i).optString("order_id"))) current = scan.getJSONObject(i);
+        }
+        require(current != null && fields.get("uid").equals(current.optString("uid")), "OWNER_MISMATCH");
+        owned = current;
+        require(!TERMINAL.contains(owned.optString("audit_status_text")), "ENTRY_PASS_UNAVAILABLE");
+        if (Set.of("已预约", "未核销").contains(owned.optString("audit_status_text"))) detail = cachedReadDetail(id);
+      }
+    }
+    if (detail == null) detail = readOrderDetail(id, false);
     require(id.equals(detail.optString("order_id")), "ORDER_DETAILS_IDENTITY_MISMATCH");
     require(!detail.has("uid") || fields.get("uid").equals(detail.optString("uid")), "OWNER_MISMATCH");
     JSONArray rows = detail.optJSONArray("details"), passes = new JSONArray();

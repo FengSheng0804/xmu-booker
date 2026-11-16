@@ -57,7 +57,7 @@ public final class ExecutionFailure {
   public static String description(Throwable error, String phase) {
     String why;
     switch (code(error)) {
-      case "NETWORK_TIMEOUT": why = "网络请求超时，请检查网络和学校服务后再安排计划"; break;
+      case "NETWORK_TIMEOUT": why = "网络请求超时，学校服务可能繁忙"; break;
       case "NETWORK_UNAVAILABLE": why = "无法连接学校服务，请检查网络"; break;
       case "TLS_FAILED": why = "学校连接安全校验失败"; break;
       case "SCHOOL_RESPONSE_INVALID": why = "学校返回的数据格式异常"; break;

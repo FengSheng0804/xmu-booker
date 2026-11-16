@@ -286,7 +286,8 @@ class IsolatedReconciliationTest {
         assertEquals("NETWORK_TIMEOUT", receipt.getJSONObject("failure").getString("code"))
         assertTrue(receipt.has("claim")); assertFalse(receipt.has("detail"))
         assertFalse(task.receipt.contains("private request"))
-        assertEquals(1, wire.reads)
+        assertEquals(10, wire.reads)
+        assertEquals(10, receipt.getJSONObject("retry").getInt("attempts"))
     }
 
     @Test fun malformedSchoolDataRecordsItsTypeWithoutPersistingTheResponse() {
@@ -298,6 +299,6 @@ class IsolatedReconciliationTest {
         assertTrue(task.reason.contains("学校返回的数据格式异常"))
         assertEquals("org.json.JSONException", JSONObject(task.receipt).getJSONObject("failure").getString("exception_type"))
         assertFalse(task.receipt.contains("synthetic-secret"))
-        assertEquals(1, wire.reads)
+        assertEquals(10, wire.reads)
     }
 }
