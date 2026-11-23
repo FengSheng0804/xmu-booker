@@ -21,6 +21,8 @@ class ScheduledRetryDeviceTest {
     private lateinit var db: LocalDatabase
     private lateinit var engine: LocalEngine
     private var opens = 0
+    private var factoryCalls = 0
+    private var rejectSessionAt = 0
     private var baselineFailures = 0
     private var inventoryFailures = 0
     private var fullInventoryReads = 0
@@ -77,7 +79,11 @@ class ScheduledRetryDeviceTest {
     }
     @Before fun setup() {
         db = Room.inMemoryDatabaseBuilder(context, LocalDatabase::class.java).allowMainThreadQueries().build()
-        engine = LocalEngine(context, db, { SchoolSession(record(), wire) }, { "ABCD" }, "synthetic-owner", prefsName)
+        engine = LocalEngine(context, db, {
+            factoryCalls++
+            if (factoryCalls == rejectSessionAt) error("READ_CHECK_ORDERS_REJECTED")
+            SchoolSession(record(), wire)
+        }, { "ABCD" }, "synthetic-owner", prefsName)
         context.getSharedPreferences(prefsName, 0).edit().putBoolean("real_execution", true).commit()
         db.store().savePlan(LocalDatabase.Plan().apply {
             id="plan"; enabled=true; json=JSONObject().put("repeat","ONCE").put("date",day).toString()
@@ -147,5 +153,12 @@ class ScheduledRetryDeviceTest {
         fullInventoryReads=100; engine.execute("task")
         assertEquals("FAILED",task().state); assertEquals(10,attempts()); assertEquals(0,submits)
         assertEquals(1,reads)
+    }
+    @Test fun twoTimeoutsThenNewSessionRejectionStillRetriesAndSucceeds() {
+        baselineFailures=2; rejectSessionAt=3; engine.execute("task")
+        assertEquals("SUCCEEDED",task().state); assertEquals(4,attempts()); assertEquals(1,submits)
+        val history = JSONObject(task().receipt).getJSONObject("retry").getJSONArray("failures")
+        assertEquals(3,history.length())
+        assertEquals("READ_CHECK_ORDERS_REJECTED",history.getJSONObject(2).getString("code"))
     }
 }

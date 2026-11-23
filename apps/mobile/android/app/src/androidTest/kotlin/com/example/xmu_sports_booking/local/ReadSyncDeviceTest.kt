@@ -14,6 +14,19 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Synthetic protocol tests; the explicit opt-in probe performs reads only. */
 @RunWith(AndroidJUnit4::class)
 class ReadSyncDeviceTest {
+    @Test fun optInFreshBookingSessionReadProbe() {
+        if (InstrumentationRegistry.getArguments().getString("R79FreshReads") != "true") return
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        repeat(2) {
+            SchoolSession.open(context).use { session ->
+                val rows = session.orders(false)
+                InstrumentationRegistry.getInstrumentation().sendStatus(0, android.os.Bundle().apply {
+                    putString("fresh_session_result", "OWNER_VERIFIED_READ_OK")
+                    putInt("orders_count",rows.length())
+                })
+            }
+        }
+    }
     private fun reader(wire: SchoolSession.Wire): SchoolSession {
         val fields = TreeMap(mapOf("timestamp" to "1793588880", "nonce" to "123456",
             "course_id" to "0", "uid" to "4242", "card_id" to "12345678", "login_type" to "4",

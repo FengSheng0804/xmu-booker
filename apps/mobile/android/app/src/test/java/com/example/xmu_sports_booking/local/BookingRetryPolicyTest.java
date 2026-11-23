@@ -14,13 +14,13 @@ public class BookingRetryPolicyTest {
     assertFalse(BookingRetryPolicy.retry(timeout, false, 1, 118500, 120000));
   }
   @Test public void schoolCapacityAndTransientReadFailuresMayRecover() {
-    for (String code : new String[]{"NO_AVAILABLE_TARGET", "VENUE_UNAVAILABLE", "SCHOOL_HTTP_FAILED", "READ_CHECK_HTTP_FAILED"})
+    for (String code : new String[]{"NO_AVAILABLE_TARGET", "VENUE_UNAVAILABLE", "SCHOOL_HTTP_FAILED", "READ_CHECK_HTTP_FAILED", "READ_CHECK_ORDERS_REJECTED"})
       assertTrue(code, BookingRetryPolicy.retry(new Exception(code), false, 1, 0, 120000));
     assertTrue(BookingRetryPolicy.transientRead(new RuntimeException(new SocketTimeoutException())));
   }
   @Test public void identityPaymentModelAndAmbiguousSubmissionNeverRestart() {
     for (String code : new String[]{"AUTH_REQUIRED", "OWNER_MISMATCH", "SCHOOL_REJECTED", "PENDING_RECONCILIATION",
-        "MODEL_RUNTIME_UNAVAILABLE", "EXTRA_INPUT_REQUIRED", "EXECUTION_STOPPED"})
+        "MODEL_RUNTIME_UNAVAILABLE", "EXTRA_INPUT_REQUIRED", "EXECUTION_STOPPED", "READ_CHECK_IDENTITY_REJECTED", "READ_CHECK_LOGIN_REJECTED"})
       assertFalse(code, BookingRetryPolicy.retry(new Exception(code), false, 1, 0, 120000));
   }
 }

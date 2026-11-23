@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:xmu_sports_booking/main.dart';
 import 'package:xmu_sports_booking/main_capture.dart';
 import 'package:xmu_sports_booking/local/local_api.dart';
+import 'package:xmu_sports_booking/local/local_app.dart';
 import 'package:xmu_sports_booking/local/plan_editor.dart';
 import 'package:xmu_sports_booking/local/venue_catalog.dart';
 import 'package:xmu_sports_booking/local/slot_option.dart';
@@ -90,6 +91,24 @@ void main() {
     expect(venueCampus({'stadium_name': '翔安校区新馆'}), '翔安校区');
     expect(venueCampus({'stadium_id': '999'}), '其他校区（待确认）');
   });
+  testWidgets('authorized launch warms once and periodic refresh does not warm again', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: LocalHomePage()));
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'warmReadSession').length, 1);
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'warmReadSession').length, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('launch without saved authorization does not warm a school session', (tester) async {
+    home['authorization'] = {'has_token': false};
+    await tester.pumpWidget(const MaterialApp(home: LocalHomePage()));
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'warmReadSession'), isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets('campus filters editor venues and query uses the new selection',
       (tester) async {
     await tester
@@ -317,7 +336,7 @@ void main() {
     expect(find.text('需要完善执行条件'), findsOneWidget);
     expect(find.text('服务器设置'), findsNothing);
     expect(find.text('卡密兑换'), findsNothing);
-    expect(calls.every((c) => c.method == 'home'), isTrue);
+    expect(calls.every((c) => ['home', 'warmReadSession'].contains(c.method)), isTrue);
     await tester.pumpWidget(const SizedBox.shrink());
   });
   testWidgets(

@@ -18,11 +18,14 @@ class _LocalHomePageState extends State<LocalHomePage>
   Json? data;
   int tab = 0;
   bool busy = false;
+  bool warmingReadSession = false;
   String? error;
   String? selectedCampus;
   int visibleOrders = 10, visibleMessages = 10;
   final messageScroll = ScrollController();
   final orderScroll = ScrollController();
+  final planScroll = ScrollController();
+  final executionScroll = ScrollController();
   bool loadingOrderTimes = false;
   bool orderSheetOpen = false, loadingMoreOrders = false;
   final attemptedOrderTimes = <String>{};
@@ -32,7 +35,7 @@ class _LocalHomePageState extends State<LocalHomePage>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    refresh();
+    refresh(warmUp: true);
     timer = Timer.periodic(const Duration(seconds: 5), (_) {
       if (!busy) refresh(silent: true);
     });
@@ -43,6 +46,8 @@ class _LocalHomePageState extends State<LocalHomePage>
     timer?.cancel();
     messageScroll.dispose();
     orderScroll.dispose();
+    planScroll.dispose();
+    executionScroll.dispose();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -50,7 +55,7 @@ class _LocalHomePageState extends State<LocalHomePage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      refresh();
+      refresh(warmUp: true);
     } else if (state == AppLifecycleState.paused) {
       timer?.cancel();
     }
@@ -62,9 +67,16 @@ class _LocalHomePageState extends State<LocalHomePage>
     }
   }
 
-  Future<void> refresh({bool silent = false}) async {
+  Future<void> refresh({bool silent = false, bool warmUp = false}) async {
     try {
       final result = await api.home();
+      if (mounted && warmUp && !warmingReadSession &&
+          (result['authorization'] as Map?)?['has_token'] == true) {
+        warmingReadSession = true;
+        unawaited(api.warmReadSession().catchError((_) {}).whenComplete(() {
+          warmingReadSession = false;
+        }));
+      }
       if (mounted) {
         setState(() {
           data = result;
@@ -271,7 +283,8 @@ class _LocalHomePageState extends State<LocalHomePage>
         Text('最近同步：${beijingMillis(data?['venues_updated_at'])}'),
         if (data?['catalog_refreshing'] == true) const Text('场馆列表已可用，正在后台核对更新…'),
         if (rows('venues').isEmpty) const Text('尚无已校验场馆。完成授权后同步。'),
-        if (campus != null)
+        if (campus != null) ...[
+          const SizedBox(height: 16),
           DropdownButtonFormField<String>(
             key: ValueKey('home-campus-$campus'),
             initialValue: campus,
@@ -282,6 +295,7 @@ class _LocalHomePageState extends State<LocalHomePage>
                 .toList(),
             onChanged: busy ? null : (c) => setState(() => selectedCampus = c),
           ),
+        ],
         for (final venue in venues.where((v) => venueCampus(v) == campus))
           ListTile(
               contentPadding: EdgeInsets.zero,
@@ -312,17 +326,61 @@ class _LocalHomePageState extends State<LocalHomePage>
     ];
   }
 
-  List<Widget> plans() => [
+  Widget planList({
+    required String title,
+    required String emptyText,
+    required ScrollController controller,
+    required String storageKey,
+    required double height,
+    required int count,
+    required IndexedWidgetBuilder itemBuilder,
+  }) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Padding(
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        child: Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+      ),
+      if (count == 0)
+        Padding(padding: const EdgeInsets.only(bottom: 12), child: Text(emptyText))
+      else
+        SizedBox(
+          height: height,
+          child: Scrollbar(
+            controller: controller,
+            thumbVisibility: true,
+            child: ListView.builder(
+              key: PageStorageKey(storageKey),
+              controller: controller,
+              primary: false,
+              padding: const EdgeInsets.only(right: 10),
+              itemCount: count,
+              itemBuilder: itemBuilder,
+            ),
+          ),
+        ),
+    ],
+  );
+
+  List<Widget> plans(double viewportHeight) {
+    final plans = rows('plans');
+    final tasks = rows('tasks');
+    final listHeight = ((viewportHeight - 176) / 2).clamp(160.0, 420.0).toDouble();
+    return [
         FilledButton.icon(
             onPressed: busy ? null : () => editor(),
             icon: const Icon(Icons.add),
             label: const Text('新建本机计划')),
-        if (rows('plans').isEmpty)
-          const Padding(
-              padding: EdgeInsets.all(24),
-              child: Text('尚无计划。同步场馆后可创建，保存后自动启用。')),
-        for (final p in rows('plans'))
-          Card(key: ValueKey('plan-card-${p['id']}'), child: ListTile(
+        planList(
+          title: '本机计划',
+          emptyText: '尚无计划。同步场馆后可创建，保存后自动启用。',
+          controller: planScroll,
+          storageKey: 'local-plans-list',
+          height: listHeight,
+          count: plans.length,
+          itemBuilder: (_, index) {
+            final p = plans[index];
+            return Card(key: ValueKey('plan-card-${p['id']}'), child: ListTile(
             title: Text('${p['name']}', maxLines: 1, overflow: TextOverflow.ellipsis),
             subtitle: Text('${p['venue']['stadium_name']}\n'
                 '${p['repeat'] == 'WEEKLY' ? '每周' : p['date']} · ${p['execution_mode'] == 'MONITOR' ? '监控余量' : p['execution_time']} · '
@@ -336,12 +394,19 @@ class _LocalHomePageState extends State<LocalHomePage>
                 const PopupMenuItem(value: 'copy', child: Text('复制')),
                 if (!singlePlanEnded(p)) PopupMenuItem(value: 'toggle', child: Text(p['enabled'] == true ? '暂停' : '启用')),
                 const PopupMenuItem(value: 'delete', child: Text('删除')),
-              ]))),
-        const Padding(
-            padding: EdgeInsets.all(12),
-            child: Text('执行记录', style: TextStyle(fontWeight: FontWeight.bold))),
-        for (final t in rows('tasks'))
-          Card(key: ValueKey('execution-record-${t['id']}'),
+              ])));
+          },
+        ),
+        planList(
+          title: '执行记录',
+          emptyText: '暂无执行记录',
+          controller: executionScroll,
+          storageKey: 'local-execution-list',
+          height: listHeight,
+          count: tasks.length,
+          itemBuilder: (_, index) {
+            final t = tasks[index];
+            return Card(key: ValueKey('execution-record-${t['id']}'),
               child: ListTile(
                   title: Text('${taskStateText(t)} · ${t['date']}'),
                   subtitle: Text(
@@ -350,8 +415,11 @@ class _LocalHomePageState extends State<LocalHomePage>
                   trailing: !['PENDING', 'CLAIMED', 'SENT'].contains(t['state'])
                       ? IconButton(tooltip: '删除执行记录', icon: const Icon(Icons.delete_outline),
                           onPressed: busy ? null : () => deleteRecord(t)) : null,
-                  onTap: () => showTask(t))),
+                  onTap: () => showTask(t)));
+          },
+        ),
       ];
+  }
   Future<void> reviewTask(String id) => action(() async {
         final checked = await api.inspectTask(id);
         if (!mounted) return;
@@ -444,9 +512,13 @@ class _LocalHomePageState extends State<LocalHomePage>
                     ]))));
   }
 
-  List<Widget> orders() {
+  Widget orders() {
     WidgetsBinding.instance.addPostFrameCallback((_) => loadOrderTimes());
-    return [
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
         Text('本机缓存 ${rows('orders').length} 条学校订单'),
         FilledButton.tonal(
             onPressed: busy
@@ -460,19 +532,21 @@ class _LocalHomePageState extends State<LocalHomePage>
             child: const Text('从学校同步本人订单')),
         Text('最近同步：${beijingMillis(data?['orders_updated_at'])}'),
         const Text('以下为本机缓存，需同步取得当前状态。取消预约或学校自身的缴费事项，请前往学校原入口处理。'),
-        SizedBox(key: const ValueKey('school-orders-panel'),
+        Expanded(child: SizedBox(key: const ValueKey('school-orders-panel'),
           child: rows('orders').isEmpty
             ? const Center(child: Text('尚未同步订单，或学校未返回本人订单。'))
-            : NotificationListener<ScrollNotification>(onNotification: (notification) {
+            : RefreshIndicator(onRefresh: refresh, child:
+              NotificationListener<ScrollNotification>(onNotification: (notification) {
                 if (notification.depth == 0 && notification is ScrollUpdateNotification &&
                     (notification.scrollDelta ?? 0) > 0 && notification.metrics.extentAfter < 100 &&
                     !loadingMoreOrders) {
                   if (visibleOrders < rows('orders').length) { setState(() => visibleOrders += 10); }
                   else { unawaited(loadMoreOrders()); }
                 }
-                return true;
+                return false;
               }, child: Scrollbar(controller: orderScroll, thumbVisibility: true,
                 child: ListView.builder(key: const ValueKey('school-orders-list'), controller: orderScroll,
+                  physics: const AlwaysScrollableScrollPhysics(),
                   primary: false, itemCount: visibleOrders.clamp(0, rows('orders').length) + 1,
                   itemBuilder: (context, index) {
                     if (index >= visibleOrders.clamp(0, rows('orders').length)) { return pageHint(
@@ -486,8 +560,11 @@ class _LocalHomePageState extends State<LocalHomePage>
                 ? '预约时间暂未取得，请重新同步' : '正在读取预约日期与时段…',
               maxLines: 2, overflow: TextOverflow.ellipsis),
             trailing: const Icon(Icons.chevron_right), onTap: () => showOrder(order)));
-                  })))),
-      ];
+                  }))))),
+        ),
+      ],
+      ),
+    );
   }
   Future<void> showOrder(Json order) async {
     orderSheetOpen = true;
@@ -500,7 +577,7 @@ class _LocalHomePageState extends State<LocalHomePage>
           if (((order['detail'] as List?) ?? []).isEmpty)
             for (final line in orderTimeLines(order)) Text(line),
           for (final d in ((order['detail'] as List?) ?? []).cast<Map>())
-            Text('${d['date']} ${d['interval_time']} · ${d['area_name']} · ${d['status_text'] ?? ''}'),
+            Text('${orderDateWithWeekday('${d['date']}')} ${d['interval_time']} · ${d['area_name']} · ${d['status_text'] ?? ''}'),
           SelectableText('学校订单号：${order['order_id']}'),
           EntryPassView(orderId: '${order['order_id']}'),
         ]))));
@@ -604,21 +681,18 @@ class _LocalHomePageState extends State<LocalHomePage>
                     child: error == null
                         ? const CircularProgressIndicator()
                         : const Text('无法读取本机状态，请重试'))
+                : tab == 2
+                ? orders()
                 : RefreshIndicator(
                     onRefresh: refresh,
-                    child: Builder(builder: (_) {
-                        if (tab == 2) {
-                          final children = orders();
-                          return CustomScrollView(key: const PageStorageKey('local-tab-2'), slivers: [
-                            SliverPadding(padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
-                              sliver: SliverList.list(children: children.sublist(0, children.length - 1))),
-                            SliverPadding(padding: const EdgeInsets.symmetric(horizontal: 16),
-                              sliver: SliverFillRemaining(hasScrollBody: true, child: children.last)),
-                          ]);
-                        }
-                        final children = [...[home, plans, orders, settings][tab](), const SizedBox(height: 24)];
+                    child: LayoutBuilder(builder: (_, constraints) {
+                        final children = switch (tab) {
+                          1 => plans(constraints.maxHeight),
+                          3 => settings(),
+                          _ => home(),
+                        };
                         return ListView.builder(key: PageStorageKey('local-tab-$tab'),
-                          padding: const EdgeInsets.all(16), itemCount: children.length,
+                          padding: const EdgeInsets.fromLTRB(16, 16, 16, 40), itemCount: children.length,
                           itemBuilder: (_, index) => children[index]);
                       }))),
       ])),

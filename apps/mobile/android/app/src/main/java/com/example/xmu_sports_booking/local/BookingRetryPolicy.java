@@ -8,7 +8,7 @@ public final class BookingRetryPolicy {
 
   public static boolean transientRead(Throwable error) {
     return java.util.Set.of("NETWORK_TIMEOUT", "NETWORK_UNAVAILABLE", "SCHOOL_HTTP_FAILED",
-        "READ_CHECK_HTTP_FAILED", "SCHOOL_RESPONSE_INVALID").contains(ExecutionFailure.code(error));
+        "READ_CHECK_HTTP_FAILED", "READ_CHECK_ORDERS_REJECTED", "SCHOOL_RESPONSE_INVALID").contains(ExecutionFailure.code(error));
   }
 
   public static boolean retry(Throwable error, boolean sent, int attempt, long now, long deadline) {

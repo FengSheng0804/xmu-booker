@@ -3,6 +3,15 @@ import 'package:flutter/services.dart';
 
 typedef Json = Map<String, dynamic>;
 
+String orderDateWithWeekday(String date) {
+  final parsed = DateTime.tryParse(date);
+  if (parsed == null || !parsed.toIso8601String().startsWith('${date}T')) {
+    return date;
+  }
+  const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
+  return '$date（星期${weekdays[parsed.weekday - 1]}）';
+}
+
 List<String> orderTimeLines(Json order) {
   final times = (order['booking_times'] as List?) ?? [];
   final details = times.isNotEmpty ? times : (order['detail'] as List?) ?? [];
@@ -10,7 +19,9 @@ List<String> orderTimeLines(Json order) {
   for (final row in details.whereType<Map>()) {
     final date = '${row['date'] ?? ''}'.trim();
     final range = '${row['interval_time'] ?? ''}'.trim();
-    if (date.isNotEmpty && range.isNotEmpty) lines.add('$date $range');
+    if (date.isNotEmpty && range.isNotEmpty) {
+      lines.add('${orderDateWithWeekday(date)} $range');
+    }
   }
   return lines.toList()..sort();
 }
@@ -23,6 +34,7 @@ class LocalApi {
       channel.invokeMethod<T>(method, args);
   Future<Json> home() async =>
       jsonDecode((await call<String>('home'))!) as Json;
+  Future<void> warmReadSession() async { await call<void>('warmReadSession'); }
   Future<List<Json>> syncOrders() async =>
       (jsonDecode((await call<String>('syncOrders'))!) as List).cast<Json>();
   Future<List<Json>> orderTimes(List<String> ids) async =>
@@ -62,7 +74,8 @@ String localError(Object error) {
   if (error is PlatformException &&
       const ['READ_CHECK_IDENTITY_REJECTED', 'READ_CHECK_LOGIN_REJECTED',
         'READ_CHECK_ORDERS_REJECTED'].contains(code) &&
-      (error.message ?? '').startsWith('学校授权校验未通过（步骤：')) {
+      ((error.message ?? '').startsWith('学校授权校验未通过（步骤：') ||
+       (error.message ?? '').startsWith('学校新会话查单未通过（步骤：'))) {
     return error.message!;
   }
   return const {
@@ -74,7 +87,7 @@ String localError(Object error) {
         'READ_CHECK_REJECTED': '学校未接受已保存的授权，请在微信重新进入体育预约页面，再到本机设置更新学校授权后查单；待核对记录会保留',
         'READ_CHECK_IDENTITY_REJECTED': '学校本人身份校验未通过，请更新学校授权后查单',
         'READ_CHECK_LOGIN_REJECTED': '学校未能建立体育会话，请更新学校授权后查单；待核对记录会保留',
-        'READ_CHECK_ORDERS_REJECTED': '学校未接受本人订单读取，请更新学校授权后重试；待核对记录会保留',
+        'READ_CHECK_ORDERS_REJECTED': '学校新会话未能读取本人订单，请稍后重试；持续失败时再检查学校连接或更新授权，待核对记录会保留',
         'READ_CHECK_HTTP_FAILED': '学校授权服务暂未连接，请检查网络后重试',
         'SCHOOL_REJECTED': '学校未接受请求，请检查授权；没有自动重发预约',
         'SCHOOL_HTTP_FAILED': '学校服务暂未连接，请检查网络后重试',

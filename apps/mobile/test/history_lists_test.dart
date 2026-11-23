@@ -74,16 +74,20 @@ void main() {
     final initial = count();
     expect(initial, 11);
     expect(find.descendant(of: find.byKey(const ValueKey('order-0')),
-      matching: find.text('2026-11-14 18:30-21:00')), findsOneWidget);
+      matching: find.text('2026-11-14（星期六） 18:30-21:00')), findsOneWidget);
     expect([for (final c in calls.where((c) => c.method == 'orderTimes')) ...((c.arguments as Map)['ids'] as List)],
       List.generate(10, (i) => '$i'));
     expect(calls.where((c) => c.method == 'orderTimes').every((c) => ((c.arguments as Map)['ids'] as List).length <= 2), isTrue);
     final height = tester.getSize(panel).height;
     expect(height, greaterThan(280));
     expect(tester.getBottomLeft(panel).dy, closeTo(tester.getTopLeft(find.byType(NavigationBar)).dy, 1));
-    final outerScroll = tester.state<ScrollableState>(find.descendant(
-      of: find.byType(CustomScrollView), matching: find.byType(Scrollable)).first);
-    final before = outerScroll.position.pixels;
+    expect(find.byType(Scrollable), findsOneWidget);
+    final header = find.text('从学校同步本人订单');
+    final headerPosition = tester.getTopLeft(header);
+    await tester.drag(header, const Offset(0, -200));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(header), headerPosition);
+    expect(tester.widget<ListView>(list).controller!.offset, 0);
     await tester.pump(const Duration(seconds: 6));
     expect(count(), initial);
     await tester.drag(list, const Offset(0, -1000)); await tester.pumpAndSettle();
@@ -94,7 +98,7 @@ void main() {
     await tester.drag(list, const Offset(0, -1400)); await tester.pumpAndSettle();
     expect(count(), initial + 15);
     expect(tester.getSize(panel).height, height);
-    expect(outerScroll.position.pixels, before);
+    expect(tester.getTopLeft(header), headerPosition);
     expect(calls.where((c) => c.method == 'syncOrders'), isEmpty);
     tester.view.physicalSize = const Size(600,1000);
     await tester.pumpAndSettle();
@@ -140,9 +144,9 @@ void main() {
       {'date':'2026-11-15','interval_time':'12:00-14:00'},
       {'date':'2026-11-14','interval_time':'18:30-21:00'},
       {'date':'2026-11-14','interval_time':'18:30-21:00'}]}),
-      ['2026-11-14 18:30-21:00','2026-11-15 12:00-14:00']);
+      ['2026-11-14（星期六） 18:30-21:00','2026-11-15（星期日） 12:00-14:00']);
     expect(orderTimeLines({'detail':[{'date':'2026-11-14','interval_time':'12:00-14:00'}]}),
-      ['2026-11-14 12:00-14:00']);
+      ['2026-11-14（星期六） 12:00-14:00']);
     expect(orderTimeLines({'created_at':1}), isEmpty);
   });
 
@@ -157,10 +161,8 @@ void main() {
         home: const LocalHomePage()));
       await tester.pumpAndSettle();
       await tester.tap(find.text('订单').last); await tester.pumpAndSettle();
-      if (layout.$1.width > layout.$1.height) {
-        await tester.drag(find.byType(CustomScrollView), const Offset(0,-400)); await tester.pumpAndSettle();
-      }
-      expect(find.text('2026-11-14 18:30-21:00'), findsOneWidget);
+      expect(find.byType(Scrollable), findsOneWidget);
+      expect(find.text('2026-11-14（星期六） 18:30-21:00'), findsOneWidget);
       expect(calls.where((c) => c.method == 'orderTimes'), isEmpty);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -184,6 +186,39 @@ void main() {
     expect(count(), 26);
     expect(tester.getSize(panel).height, 280);
     expect(outerScroll.position.pixels, before);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('long plans and execution records scroll independently', (tester) async {
+    home['plans'] = List.generate(20, (i) => {
+      'id': 'p$i', 'name': '计划 $i', 'enabled': false, 'repeat': 'WEEKLY',
+      'execution_time': '07:00:00', 'venue': {'stadium_name': '测试场馆'},
+    });
+    home['tasks'] = List.generate(20, (i) => {
+      'id': 't$i', 'state': 'FAILED', 'date': '2026-11-23', 'run_at': 1,
+      'reason': '测试失败', 'target': {'stadium_name': '测试场馆', 'ranges': []},
+    });
+    await open(tester, height: 800, width: 375);
+    await tester.tap(find.text('计划').last);
+    await tester.pumpAndSettle();
+
+    Finder list(String key) => find.byKey(PageStorageKey<String>(key));
+    ScrollPosition position(Finder panel) =>
+        tester.widget<ListView>(panel).controller!.position;
+    final plans = list('local-plans-list');
+    final tasks = list('local-execution-list');
+    expect(find.byKey(const ValueKey('plan-card-p19')), findsNothing);
+    expect(find.byKey(const ValueKey('execution-record-t19')), findsNothing);
+    await tester.drag(plans, const Offset(0, -170));
+    await tester.pumpAndSettle();
+    final planOffset = position(plans).pixels;
+    expect(planOffset, greaterThan(0));
+    expect(position(tasks).pixels, 0);
+    await tester.drag(tasks, const Offset(0, -170));
+    await tester.pumpAndSettle();
+    expect(position(tasks).pixels, greaterThan(0));
+    expect(position(plans).pixels, planOffset);
+    expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

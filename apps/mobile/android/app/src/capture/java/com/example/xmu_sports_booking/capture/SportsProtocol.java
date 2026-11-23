@@ -40,6 +40,9 @@ public final class SportsProtocol {
     }
 
     public String description() {
+      if ("READ_CHECK_ORDERS_REJECTED".equals(getMessage()))
+        return "学校新会话查单未通过（步骤：" + stage + "，状态：" + status + "）：" + schoolMessage
+            + "。新会话可能尚未生效；提交前将在执行窗口内重新建立会话重试，仍失败时请检查学校连接或更新授权；待核对记录会保留。";
       return "学校授权校验未通过（步骤：" + stage + "，状态：" + status + "）：" + schoolMessage
           + "。请在微信重新进入学校体育预约页面，再到本机设置更新学校授权后查单；待核对记录会保留。";
     }
@@ -190,7 +193,8 @@ public final class SportsProtocol {
         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36"
             + " MicroMessenger/8.0.79");
     if (referer != null) connection.setRequestProperty("Referer", referer);
-    if (session != null) connection.setRequestProperty("Cookie", "PHPSESSID=" + session);
+    String cookies = verificationCookies(path, session);
+    if (!cookies.isEmpty()) connection.setRequestProperty("Cookie", cookies);
     try {
       byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
       connection.setFixedLengthStreamingMode(bytes.length);
@@ -238,6 +242,12 @@ public final class SportsProtocol {
     } finally {
       connection.disconnect();
     }
+  }
+
+  static String verificationCookies(String path, String session) {
+    // Same native (login_type=4) presentation context as SchoolSession.HttpWire.
+    if (!path.startsWith(PREFIX + "/")) return "";
+    return "login_type=4; COOKIE_IS_APP_UI=0" + (session == null ? "" : "; PHPSESSID=" + session);
   }
 
   /** Fresh authenticated UserInfo, one clean checkLogin, one own-orders read. No booking routes. */

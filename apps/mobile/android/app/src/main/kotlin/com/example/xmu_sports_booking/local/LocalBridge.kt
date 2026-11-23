@@ -52,7 +52,7 @@ class LocalBridge(private val activity: FlutterActivity, private val channel: Me
                     result.success(null)
                 }
                 else ->
-                    (if (call.method == "orderTimes") backgroundReads else if (call.method in
+                    (if (call.method in setOf("orderTimes", "warmReadSession")) backgroundReads else if (call.method in
                         setOf("syncOrders", "loadMoreOrders", "syncCatalog", "availability", "orderEntryPass")) reads else worker).execute {
                         try {
                             val engine = LocalEngine.get(activity)
@@ -61,6 +61,10 @@ class LocalBridge(private val activity: FlutterActivity, private val channel: Me
                                 when (call.method) {
                                     "home" -> engine.home().also { engine.requestReconciliation() }
                                     "syncOrders" -> engine.syncOrders()
+                                    "warmReadSession" -> {
+                                        SchoolSession.openReadOnly(activity).use { it.stadiumList() }
+                                        null
+                                    }
                                     "loadMoreOrders" -> engine.loadMoreOrders()
                                     "orderTimes" -> engine.orderTimes(call.argument<List<String>>("ids") ?: emptyList())
                                     "syncCatalog" -> engine.syncCatalog()
