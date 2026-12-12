@@ -9,7 +9,8 @@ public class BookingRetryPolicyTest {
     Throwable timeout = new SocketTimeoutException();
     assertTrue(BookingRetryPolicy.retry(timeout, false, 1, 0, 120000));
     assertTrue(BookingRetryPolicy.retry(timeout, false, 9, 0, 120000));
-    assertFalse(BookingRetryPolicy.retry(timeout, false, 10, 0, 120000));
+    assertFalse(BookingRetryPolicy.retry(timeout, false, BookingRetryPolicy.DEFAULT_MAX_ATTEMPTS, 0, 120000));
+    assertFalse(BookingRetryPolicy.retry(timeout, false, 10, 0, 120000, 10));
     assertFalse(BookingRetryPolicy.retry(timeout, true, 1, 0, 120000));
     assertFalse(BookingRetryPolicy.retry(timeout, false, 1, 118500, 120000));
   }

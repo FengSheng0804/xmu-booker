@@ -512,6 +512,35 @@ class _LocalHomePageState extends State<LocalHomePage>
                     ]))));
   }
 
+  Future<void> syncOrderList() async {
+    await api.syncOrders();
+    attemptedOrderTimes.clear();
+    visibleOrders = 10;
+    if (orderScroll.hasClients) orderScroll.jumpTo(0);
+  }
+
+  Future<void> cancelSchoolOrder(Json order) async {
+    if (busy) return;
+    final times = orderTimeLines(order).join('\n');
+    final approved = await confirm(
+      '确认取消预约？',
+      '${order['stadium_name'] ?? '学校预约'}\n'
+      '${times.isEmpty ? '' : '$times\n'}'
+      '学校订单号：${order['order_id']}\n\n'
+      '学校确认取消后，此预约将失效。',
+      confirmText: '确认取消预约',
+    );
+    if (!approved || !mounted) return;
+    await action(() async {
+      await api.cancelOrder('${order['order_id']}');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('学校已确认取消预约')),
+        );
+      }
+    });
+  }
+
   Widget orders() {
     WidgetsBinding.instance.addPostFrameCallback((_) => loadOrderTimes());
     return Padding(
@@ -523,15 +552,10 @@ class _LocalHomePageState extends State<LocalHomePage>
         FilledButton.tonal(
             onPressed: busy
                 ? null
-                : () => action(() async {
-                      await api.syncOrders();
-                      attemptedOrderTimes.clear();
-                      visibleOrders = 10;
-                      if (orderScroll.hasClients) orderScroll.jumpTo(0);
-                    }),
+                : () => action(syncOrderList),
             child: const Text('从学校同步本人订单')),
         Text('最近同步：${beijingMillis(data?['orders_updated_at'])}'),
-        const Text('以下为本机缓存，需同步取得当前状态。取消预约或学校自身的缴费事项，请前往学校原入口处理。'),
+        const Text('以下为本机缓存，需同步取得当前状态。已预约订单可在详情中取消。'),
         Expanded(child: SizedBox(key: const ValueKey('school-orders-panel'),
           child: rows('orders').isEmpty
             ? const Center(child: Text('尚未同步订单，或学校未返回本人订单。'))
@@ -568,8 +592,12 @@ class _LocalHomePageState extends State<LocalHomePage>
   }
   Future<void> showOrder(Json order) async {
     orderSheetOpen = true;
+    final canOpenCancellation = const {
+      '已预约', '预约成功', '未核销', '待核销',
+    }.contains(order['audit_status_text']);
+    bool openCancellation = false;
     try {
-    await showModalBottomSheet<void>(context: context, isScrollControlled: true,
+    openCancellation = await showModalBottomSheet<bool>(context: context, isScrollControlled: true,
       builder: (c) => SafeArea(child: SingleChildScrollView(padding: const EdgeInsets.all(24),
         child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Text('${order['stadium_name'] ?? '学校预约'}', style: Theme.of(c).textTheme.titleLarge),
@@ -579,12 +607,19 @@ class _LocalHomePageState extends State<LocalHomePage>
           for (final d in ((order['detail'] as List?) ?? []).cast<Map>())
             Text('${orderDateWithWeekday('${d['date']}')} ${d['interval_time']} · ${d['area_name']} · ${d['status_text'] ?? ''}'),
           SelectableText('学校订单号：${order['order_id']}'),
-          EntryPassView(orderId: '${order['order_id']}'),
-        ]))));
+          if (order['audit_status_text'] == '已预约')
+            EntryPassView(orderId: '${order['order_id']}'),
+          if (canOpenCancellation)
+            OutlinedButton(
+              onPressed: busy ? null : () => Navigator.pop(c, true),
+              child: const Text('取消预约'),
+            ),
+        ])))) ?? false;
     } finally {
       orderSheetOpen = false;
       if (mounted) setState(() {});
     }
+    if (openCancellation && mounted) await cancelSchoolOrder(order);
   }
   List<Widget> settings() {
     final permissions = (data?['permissions'] as Map?) ?? {};

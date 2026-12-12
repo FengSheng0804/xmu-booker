@@ -16,13 +16,16 @@ void main() {
   final venue = <String, dynamic>{'stadium_id': '12', 'venue_id': '10', 'category_id': '6',
     'stadium_name': '翔安校区游泳馆', 'project_name': '游泳馆'};
   late List<MethodCall> calls;
+  late String? orderStatus;
   setUp(() {
     calls = [];
+    orderStatus = '已预约';
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(LocalApi.channel, (call) async {
       calls.add(call);
       if (call.method == 'home') {
-        return jsonEncode({'plans': [], 'orders': [{'order_id': 'owned', ...venue, 'detail': []}], 'messages': [], 'venues': [venue],
+        return jsonEncode({'plans': [], 'orders': [{'order_id': 'owned', ...venue,
+          'detail': [], 'audit_status_text': orderStatus}], 'messages': [], 'venues': [venue],
           'tasks': [{'id': 'successful', 'state': 'SUCCEEDED', 'date': '2026-11-13', 'run_at': 1,
             'deadline': 2, 'target': {...venue, 'ranges': ['18:30-21:00']}}]});
       }
@@ -36,6 +39,22 @@ void main() {
   });
   tearDown(() => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
       .setMockMethodCallHandler(LocalApi.channel, null));
+
+  for (final status in ['已核销', '已取消', '待支付', null]) {
+    testWidgets('order status $status does not request or show an entry QR code', (tester) async {
+      orderStatus = status;
+      await tester.pumpWidget(const MaterialApp(home: LocalHomePage()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('订单').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('order-owned')));
+      await tester.pumpAndSettle();
+      expect(find.text('学校订单号：owned'), findsOneWidget);
+      expect(find.byType(EntryPassView), findsNothing);
+      expect(calls.where((call) => call.method == 'orderEntryPass'), isEmpty);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
 
   for (final size in [const Size(375, 800), const Size(844, 390)]) {
     testWidgets('fullscreen entry code fits $size with large text and reduced motion', (tester) async {

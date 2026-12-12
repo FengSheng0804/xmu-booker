@@ -28,6 +28,10 @@ void main() {
       if (call.method == 'deleteExecutionRecord') {
         (home['tasks'] as List).removeWhere((row) => row['id'] == (call.arguments as Map)['id']);
       }
+      if (call.method == 'cancelOrder') {
+        (home['orders'] as List).single['audit_status_text'] = '已取消';
+        return null;
+      }
       if (call.method == 'loadMoreOrders' && serverOrders != null) {
         final current = (home['orders'] as List).cast<Json>();
         home['orders'] = [...current, ...serverOrders!.skip(current.length).take(10)];
@@ -126,7 +130,10 @@ void main() {
 
   testWidgets('opening a QR order pauses further background appointment time batches', (tester) async {
     final gate = Completer<void>(); firstTimeLookupGate = gate;
-    home['orders'] = List.generate(10, (i) => {'order_id':'qr-$i','stadium_name':'测试场馆','detail':[]});
+    home['orders'] = List.generate(10, (i) => {
+      'order_id': 'qr-$i', 'stadium_name': '测试场馆',
+      'audit_status_text': '已预约', 'detail': [],
+    });
     await open(tester, height: 800);
     await tester.tap(find.text('订单').last); await tester.pumpAndSettle();
     expect(calls.where((c) => c.method == 'orderTimes').length, 1);
@@ -186,6 +193,38 @@ void main() {
     expect(count(), 26);
     expect(tester.getSize(panel).height, 280);
     expect(outerScroll.position.pixels, before);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('order cancellation requires confirmation and shows the refreshed state', (tester) async {
+    home['orders'] = [{
+      'order_id': 'cancel-me', 'stadium_name': '测试场馆', 'audit_status_text': '已预约',
+      'booking_times': [{'date': '2026-11-24', 'interval_time': '18:00-19:30'}],
+    }];
+    await open(tester, height: 800);
+    await tester.tap(find.text('订单').last);
+    await tester.pumpAndSettle();
+    Future<void> openConfirmation() async {
+      await tester.tap(find.byKey(const ValueKey('order-cancel-me')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('取消预约'));
+      await tester.tap(find.text('取消预约'));
+      await tester.pumpAndSettle();
+    }
+    await openConfirmation();
+    expect(find.textContaining('学校订单号：cancel-me'), findsOneWidget);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'cancelOrder'), isEmpty);
+    await openConfirmation();
+    await tester.tap(find.text('确认取消预约'));
+    await tester.pumpAndSettle();
+    expect(calls.where((c) => c.method == 'cancelOrder').single.arguments,
+      {'id': 'cancel-me', 'confirmed': true});
+    expect(find.text('测试场馆 · 已取消'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('order-cancel-me')));
+    await tester.pumpAndSettle();
+    expect(find.text('取消预约'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

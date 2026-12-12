@@ -28,6 +28,7 @@ class IsolatedReconciliationTest {
         .put("stadium_name", "Synthetic Gym").put("project_name", "Fitness")
         .put("date", "2026-11-13").put("owner_digest", "isolated-owner")
         .put("ranges", JSONArray().put("12:00-13:30").put("18:30-21:00"))
+        .put("max_attempts", 10)
 
     private fun record(): JSONObject {
         val fields = TreeMap(mapOf("timestamp" to "1793588880", "nonce" to "123456",
@@ -110,6 +111,33 @@ class IsolatedReconciliationTest {
         assertEquals("SUCCEEDED", result.getString("state"))
         assertFalse(result.getBoolean("can_release"))
         assertFalse(JSONObject(db.store().task("unknown").receipt).has("manual_resolution"))
+    }
+
+    @Test fun releaseReturnsOrderAlreadyConfirmedWhileDialogWasOpen() {
+        assertTrue(engine.inspectTask("unknown").getBoolean("can_release"))
+        wire.rows.put(order())
+        engine.reconcilePending()
+        val reads = wire.reads
+        val result = engine.releaseTask("unknown", true)
+        assertEquals("SUCCEEDED", result.getString("state"))
+        assertFalse(result.getBoolean("can_release"))
+        assertEquals(reads, wire.reads)
+    }
+
+    @Test fun legacyExplicitCapacityRejectionClearsOnlyAfterSuccessfulLookup() {
+        val receipt = JSONObject().put("failure",
+            JSONObject().put("phase", "SUBMIT_BOOKING").put("code", "SCHOOL_REJECTED"))
+        db.store().finish("unknown", "UNKNOWN", receipt.toString(), "旧记录待核对", 1)
+        db.store().message(LocalDatabase.Message().apply {
+            id = "unknown:UNKNOWN"
+            text = "提交结果待核对，禁止自动重发。学校拒绝请求（步骤：提交预约，状态：0）：预约名额已满"
+        })
+        wire.failRead = true
+        assertThrows(Exception::class.java) { engine.inspectTask("unknown") }
+        assertEquals("UNKNOWN", db.store().task("unknown").state)
+        wire.failRead = false
+        assertEquals("FAILED", engine.inspectTask("unknown").getString("state"))
+        assertTrue(db.store().task("unknown").reason.contains("阻塞已解除"))
     }
 
     @Test fun unpaidOrderIsRecognizedWithoutTreatingItAsMissing() {

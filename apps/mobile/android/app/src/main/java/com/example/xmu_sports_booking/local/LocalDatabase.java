@@ -158,8 +158,8 @@ public abstract class LocalDatabase extends RoomDatabase {
     int updateClaim(String id, String claim, String receipt, String reason, long now);
 
     @Query("UPDATE tasks SET state='PENDING', prepareAt=:nextAt, receipt=:receipt, reason=:reason, updatedAt=:now"
-        + " WHERE id=:id AND state='CLAIMED' AND receipt=:claim")
-    int deferMonitor(String id, String claim, long nextAt, String receipt, String reason, long now);
+        + " WHERE id=:id AND state=:expectedState AND receipt=:expectedReceipt")
+    int deferMonitor(String id, String expectedState, String expectedReceipt, long nextAt, String receipt, String reason, long now);
 
     @Query(
         "UPDATE tasks SET state='CANCELLED', reason='计划已停用', updatedAt=:now WHERE planId=:planId"
@@ -184,6 +184,9 @@ public abstract class LocalDatabase extends RoomDatabase {
 
     @Query("SELECT * FROM messages ORDER BY createdAt DESC LIMIT 200")
     List<Message> messages();
+
+    @Query("SELECT text FROM messages WHERE id=:id")
+    String messageText(String id);
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     void message(Message row);

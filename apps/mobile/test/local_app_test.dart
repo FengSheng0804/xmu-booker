@@ -347,7 +347,7 @@ void main() {
     await tester.tap(find.text('订单').last);
     await tester.pumpAndSettle();
     expect(find.textContaining('以下为本机缓存'), findsOneWidget);
-    expect(find.textContaining('取消预约或学校自身'), findsOneWidget);
+    expect(find.textContaining('已预约订单可在详情中取消'), findsOneWidget);
     expect(find.text('取消预约'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });

@@ -203,6 +203,9 @@ class _OwnSportsCapturePageState extends State<OwnSportsCapturePage>
                       child: Column(mainAxisSize: MainAxisSize.min, children: [
                         const Text(
                             '请先分屏或悬浮显示系统设置和本App，再在系统“无线调试”中选择“使用配对码配对设备”。配对完成前必须保持系统配对码窗口打开，关闭后原端口和配对码会失效。这里只连接本手机。'),
+                        TextButton(
+                            onPressed: openSettings,
+                            child: const Text('打开无线调试设置')),
                         const SizedBox(height: 12),
                         TextFormField(
                             controller: port,
@@ -428,7 +431,7 @@ class _OwnSportsCapturePageState extends State<OwnSportsCapturePage>
                           Wrap(spacing: 8, runSpacing: 8, children: [
                             OutlinedButton(
                                 onPressed: busy ? null : openSettings,
-                                child: const Text('打开系统设置')),
+                                child: const Text('打开无线调试设置')),
                             OutlinedButton(
                                 onPressed: busy ? null : pair,
                                 child: Text(paired ? '重新配对' : '首次系统配对')),

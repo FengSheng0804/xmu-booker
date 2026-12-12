@@ -38,6 +38,7 @@ class ScheduledRetryDeviceTest {
     private fun target() = JSONObject("{stadium_id:16,venue_id:14,category_id:8,stadium_name:'Synthetic Gym',project_name:'Fitness'}")
         .put("date", day).put("owner_digest", "synthetic-owner")
         .put("ranges", JSONArray().put("16:30-18:00"))
+        .put("max_attempts", 10)
     private fun record(): JSONObject {
         val f = TreeMap(mapOf("timestamp" to "1793588880", "nonce" to "123456", "course_id" to "0",
             "uid" to "4242", "card_id" to "12345678", "login_type" to "4", "type" to "1",

@@ -23,6 +23,7 @@ class MonitoringEngineTest {
     private var submits = 0
     private var preparations = 0
     private var failSubmit = false
+    private var submitRejection: String? = null
     private var failInventory = false
     private val orders = JSONArray()
     private fun record(): JSONObject {
@@ -48,7 +49,9 @@ class MonitoringEngineTest {
             route.endsWith("addOrder") -> {
                 submits++
                 if (failSubmit) throw java.net.SocketTimeoutException("private submit")
-                orders.put(JSONObject("{uid:'4242',order_id:'synthetic-order',stadium_id:16,venue_id:14,category_id:8,stadium_name:'Synthetic Gym',project_name:'Fitness',audit_status_text:'已预约',detail:[{date:'$day',interval_time:'16:30-18:00',area_id:67,area_name:'A',status:1}]}"))
+                val rejection = submitRejection
+                if (rejection != null) result.json.put("status", 0).put("info", rejection)
+                else orders.put(JSONObject("{uid:'4242',order_id:'synthetic-order',stadium_id:16,venue_id:14,category_id:8,stadium_name:'Synthetic Gym',project_name:'Fitness',audit_status_text:'已预约',detail:[{date:'$day',interval_time:'16:30-18:00',area_id:67,area_name:'A',status:1}]}"))
             }
             else -> error("UNEXPECTED_ROUTE")
         }
@@ -62,6 +65,7 @@ class MonitoringEngineTest {
         .put("monitor_start_at", System.currentTimeMillis() - 1000).put("monitor_end_at", System.currentTimeMillis() + 3600000)
         .put("release_time", "00:00:00").put("execution_time", "00:00:00").put("days_before", 0)
         .put("window_seconds", 120).put("prepare_lead_seconds", 0).put("priority", 1).put("enabled", true).put("rule_confirmed", true)
+        .put("max_attempts", 2)
     @Before fun setup() {
         db = Room.inMemoryDatabaseBuilder(context, LocalDatabase::class.java).allowMainThreadQueries().build()
         engine = LocalEngine(context, db, { SchoolSession(record(), wire) }, { "ABCD" }, "synthetic-owner", prefsName)
@@ -93,6 +97,29 @@ class MonitoringEngineTest {
         selected = 9; failSubmit = true; engine.execute(task().id)
         assertEquals("UNKNOWN", task().state); assertEquals(1, submits)
         engine.generate(); assertEquals("UNKNOWN", task().state); assertEquals(1, submits)
+    }
+    @Test fun explicitCapacityRejectionWithNoOrderResumesAtNextPoll() {
+        selected = 9
+        submitRejection = "当前已选Synthetic Gym 16:30-18:00预约名额已满"
+        engine.execute(task().id)
+        assertEquals("PENDING", task().state)
+        assertTrue(task().reason.contains("学校确认名额已满"))
+        assertTrue(db.store().plans().single().enabled)
+        engine.execute(task().id)
+        assertEquals(1, submits)
+        submitRejection = null
+        dueNow()
+        engine.execute(task().id)
+        assertEquals("SUCCEEDED", task().state)
+        assertEquals(2, submits)
+    }
+    @Test fun explicitCaptchaRejectionWithNoOrderEndsWithActualReason() {
+        selected = 9
+        submitRejection = "验证码错误"
+        engine.execute(task().id)
+        assertEquals("FAILED", task().state)
+        assertTrue(task().reason.contains("验证码错误"))
+        assertEquals(1, submits)
     }
     @Test fun processRecoveryRestoresOnlyUnsentClaimsAndPreservesSentBarrier() {
         db.store().claim(task().id, System.currentTimeMillis(), "claim")

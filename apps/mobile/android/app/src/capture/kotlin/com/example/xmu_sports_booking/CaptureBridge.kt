@@ -1,5 +1,6 @@
 package com.example.xmu_sports_booking
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
@@ -43,13 +44,22 @@ class CaptureBridge(private val activity: FlutterActivity, channel: MethodChanne
                 when (call.method) {
                     "status" -> reply.success(metadata())
                     "settings" -> {
-                        val direct = Intent("android.settings.WIRELESS_DEBUGGING_SETTINGS")
-                        val intent =
-                            if (direct.resolveActivity(activity.packageManager) != null) direct
-                            else Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        activity.startActivity(intent)
-                        reply.success(null)
+                        val opened = listOf(
+                            "android.settings.WIRELESS_DEBUGGING_SETTINGS",
+                            Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS,
+                            Settings.ACTION_SETTINGS,
+                        ).any { action ->
+                            try {
+                                activity.startActivity(Intent(action))
+                                true
+                            } catch (_: ActivityNotFoundException) {
+                                false
+                            } catch (_: SecurityException) {
+                                false
+                            }
+                        }
+                        if (opened) reply.success(null)
+                        else reply.error("SETTINGS_UNAVAILABLE", null, null)
                     }
                     "pair" -> {
                         val port = call.argument<Int>("pairing_port") ?: 0

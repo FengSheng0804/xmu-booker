@@ -82,6 +82,11 @@ internal constructor(
 
         fun nowDate(): LocalDate = LocalDate.now(zone)
 
+        /** Per-plan retry limit; default 30, clamped to 1..99. */
+        fun maxAttempts(plan: JSONObject): Int =
+            plan.optInt("max_attempts", BookingRetryPolicy.DEFAULT_MAX_ATTEMPTS)
+                .coerceIn(1, BookingRetryPolicy.HARD_MAX_ATTEMPTS)
+
         fun singlePlanFinished(plan: JSONObject, state: String): Boolean =
             plan.optString("repeat") == "ONCE" &&
                 state in setOf("SUCCEEDED", "FAILED", "EXPIRED", "UNKNOWN", "PAYMENT_REQUIRED")
@@ -324,7 +329,8 @@ internal constructor(
     fun syncOrders(): JSONArray = synchronized(orderPagingLock) {
         val owner = ownerDigest()
         val epoch = epoch()
-        val reconcile = dao.pendingReconciliation().isNotEmpty()
+        val pending = dao.pendingReconciliation()
+        val reconcile = pending.isNotEmpty()
         readSession().use { session ->
             (if (reconcile) session.orders(true) else session.displayOrderPage(1)).also {
                 synchronized(this) {
@@ -332,8 +338,35 @@ internal constructor(
                     cache("order_pages", JSONArray().put(JSONObject().put("next_page", 2)
                         .put("has_more", !reconcile && it.length() >= 10)))
                 }
-                if (reconcile) reconcileOrders(session, it, owner, epoch)
+                if (reconcile) reconcileOrders(pending, session, it, owner, epoch)
             }
+        }
+    }
+
+    fun cancelOrder(id: String) = synchronized(orderPagingLock) {
+        val owner = ownerDigest()
+        val currentEpoch = epoch()
+        sessions().use { school ->
+            school.cancelOrder(id) {
+                synchronized(this) {
+                    check(epoch() == currentEpoch && ownerDigest() == owner) { "AUTHORIZATION_CHANGED" }
+                }
+            }
+        }
+        synchronized(this) updateCache@{
+            check(epoch() == currentEpoch && ownerDigest() == owner) { "AUTHORIZATION_CHANGED" }
+            val cached = dao.cached("orders") ?: return@updateCache
+            val rows = JSONArray(cached.json)
+            for (index in 0 until rows.length()) {
+                val row = rows.getJSONObject(index)
+                if (row.optString("order_id") == id) {
+                    row.put("audit_status", 3).put("audit_status_text", "已取消")
+                    row.put("detail", JSONArray())
+                    row.remove("qrcode")
+                }
+            }
+            cached.json = rows.toString()
+            dao.cache(cached)
         }
     }
 
@@ -445,19 +478,21 @@ internal constructor(
         }
     }
 
-    fun reconcilePending() {
-        if (dao.pendingReconciliation().isEmpty()) return
+    fun reconcilePending() = synchronized(orderPagingLock) {
+        val pending = dao.pendingReconciliation()
+        if (pending.isEmpty()) return@synchronized
         val owner = ownerDigest()
         val currentEpoch = epoch()
         sessions().use { school ->
             val orders = school.orders(true)
             cacheCurrent("orders", orders, owner, currentEpoch)
-            reconcileOrders(school, orders, owner, currentEpoch)
+            reconcileOrders(pending, school, orders, owner, currentEpoch)
         }
     }
 
-    private fun reconcileOrders(school: SchoolSession, orders: JSONArray, owner: String, currentEpoch: Long) {
-        for (task in dao.pendingReconciliation()) {
+    private fun reconcileOrders(pending: List<LocalDatabase.Task>, school: SchoolSession, orders: JSONArray,
+        owner: String, currentEpoch: Long) {
+        for (task in pending) {
             if (JSONObject(task.target).optString("owner_digest") == owner)
                 applyLookup(task, school, orders, owner, currentEpoch, false)
         }
@@ -623,6 +658,9 @@ internal constructor(
         ) {
             "INVALID_PLAN"
         }
+        if (plan.has("max_attempts")) {
+            require(plan.getInt("max_attempts") in 1..BookingRetryPolicy.HARD_MAX_ATTEMPTS) { "INVALID_PLAN" }
+        }
         executionWindow(plan, nowDate())
         require(plan.getInt("priority") in 1..99) { "INVALID_PLAN" }
         val weekly = plan.getJSONObject("weekdays")
@@ -732,6 +770,7 @@ internal constructor(
                         .put("owner_digest", p.getString("owner_digest"))
                         .put("execution_mode", p.optString("execution_mode", "TIMED"))
                         .put("poll_seconds", if (MonitorRules.enabled(p)) MonitorRules.interval(p) else 0)
+                        .put("max_attempts", maxAttempts(p))
                 val task =
                     LocalDatabase.Task().apply {
                         id = UUID.nameUUIDFromBytes((plan.id + ":" + day).toByteArray()).toString()
@@ -779,9 +818,12 @@ internal constructor(
         val previous = dao.task(task.id) ?: return
         task.state = state
         task.receipt = receipt.toString()
+        val monitorCanResume = state == "UNKNOWN" &&
+            receipt.optString("definite_rejection") == "CAPACITY_FULL" &&
+            MonitorRules.enabled(JSONObject(task.target))
         db.runInTransaction {
             dao.finish(task.id, state, receipt.toString(), reason, System.currentTimeMillis())
-            dao.plan(task.planId)?.let { retireSingle(it, task) }
+            if (!monitorCanResume) dao.plan(task.planId)?.let { retireSingle(it, task) }
         }
         if (previous.state != state || previous.reason != reason) message(task, reason)
     }
@@ -807,10 +849,12 @@ internal constructor(
         }
     }
 
-    private fun blockingTasks(task: LocalDatabase.Task): List<LocalDatabase.Task> =
-        dao.unresolved(task.date).filter {
-            it.id != task.id && sameBookingScope(JSONObject(it.target), JSONObject(task.target))
+    private fun blockingTasks(task: LocalDatabase.Task): List<LocalDatabase.Task> {
+        return dao.unresolved(task.date).filter {
+            it.id != task.id &&
+                sameBookingScope(JSONObject(it.target), JSONObject(task.target))
         }
+    }
 
     @Synchronized
     internal fun activeMonitor(): Boolean = enabled && dao.activeUnsent().any {
@@ -820,11 +864,12 @@ internal constructor(
     }
 
     @Synchronized
-    private fun deferMonitor(task: LocalDatabase.Task, claim: String, cause: String, transientError: Boolean = false): Boolean {
+    private fun deferMonitor(task: LocalDatabase.Task, claim: String, cause: String,
+        transientError: Boolean = false, expectedState: String = "CLAIMED"): Boolean {
         val current = dao.task(task.id) ?: return false
         val now = System.currentTimeMillis()
         if (!enabled || dao.plan(task.planId)?.enabled != true || now >= task.deadline ||
-            current.state != "CLAIMED" || current.receipt != claim) return false
+            current.state != expectedState || current.receipt != claim) return false
         val before = JSONObject(claim).optJSONObject("monitor") ?: JSONObject()
         val errors = if (transientError) before.optInt("consecutive_errors") + 1 else 0
         val monitor = JSONObject().put("polls", before.optInt("polls") + 1)
@@ -832,10 +877,24 @@ internal constructor(
         val next = MonitorRules.nextPoll(now, task.deadline, MonitorRules.interval(JSONObject(task.target)), errors)
         monitor.put("next_check_at", next)
         val receipt = JSONObject().put("monitor", monitor)
-        val deferred = dao.deferMonitor(task.id, claim, next, receipt.toString(),
-            if (transientError) "监控暂缓：$cause，稍后继续检查" else "监控中：暂无可预约名额，等待下一次检查", now) == 1
+        val reason = when {
+            transientError -> "监控暂缓：$cause，稍后继续检查"
+            expectedState != "CLAIMED" -> "监控中：学校确认名额已满，已查无对应订单，等待下一次检查"
+            else -> "监控中：暂无可预约名额，等待下一次检查"
+        }
+        val deferred = dao.deferMonitor(task.id, expectedState, claim, next, receipt.toString(), reason, now) == 1
         if (deferred) schedule()
         return deferred
+    }
+
+    private fun definiteSubmissionRejection(message: String): String? {
+        val reason = message.trim().trimEnd('。', '！', '!')
+        return when {
+            reason == "预约名额已满" ||
+                (reason.startsWith("当前已选") && reason.endsWith("预约名额已满")) -> "CAPACITY_FULL"
+            reason == "验证码错误" -> "CAPTCHA_REJECTED"
+            else -> null
+        }
     }
 
     /** Run on one worker thread. Waiting does not hold the mutation lock so the user can pause. */
@@ -848,8 +907,10 @@ internal constructor(
         if (task.state != "PENDING") return
         if (task.prepareAt > System.currentTimeMillis() + 1000) return
         val monitoring = MonitorRules.enabled(JSONObject(task.target))
+        val taskMaxAttempts = JSONObject(task.target).optInt("max_attempts", BookingRetryPolicy.DEFAULT_MAX_ATTEMPTS)
+            .coerceIn(1, BookingRetryPolicy.HARD_MAX_ATTEMPTS)
         val previousRetry = JSONObject(task.receipt).optJSONObject("retry") ?: JSONObject()
-        val firstAttempt = if (monitoring) 1 else previousRetry.optInt("attempts", 0).coerceIn(0, BookingRetryPolicy.MAX_ATTEMPTS) + 1
+        val firstAttempt = if (monitoring) 1 else previousRetry.optInt("attempts", 0).coerceIn(0, taskMaxAttempts) + 1
         var claim = JSONObject().put("claim", UUID.randomUUID().toString()).also {
             if (monitoring) JSONObject(task.receipt).optJSONObject("monitor")?.let { previous -> it.put("monitor", previous) }
             else it.put("retry", previousRetry)
@@ -865,18 +926,18 @@ internal constructor(
         }
         var sent = false
         var phase = "CHECK_PLAN"
-        if (firstAttempt > BookingRetryPolicy.MAX_ATTEMPTS) {
-            synchronized(this) { finish(task, "FAILED", "预约未完成：已用完10次尝试", JSONObject(claim)) }
+        if (firstAttempt > taskMaxAttempts) {
+            synchronized(this) { finish(task, "FAILED", "预约未完成：已用完${taskMaxAttempts}次尝试", JSONObject(claim)) }
             return
         }
-        for (attempt in firstAttempt..(if (monitoring) 1 else BookingRetryPolicy.MAX_ATTEMPTS)) {
+        for (attempt in firstAttempt..(if (monitoring) 1 else taskMaxAttempts)) {
         try {
             if (!monitoring) {
                 synchronized(this) {
                     val receipt = JSONObject(claim).put("retry", JSONObject(claim).getJSONObject("retry")
-                        .put("attempts", attempt).put("max_attempts", BookingRetryPolicy.MAX_ATTEMPTS))
+                        .put("attempts", attempt).put("max_attempts", taskMaxAttempts))
                     val updated = receipt.toString()
-                    if (dao.updateClaim(id, claim, updated, "正在尝试预约（第${attempt}/10次）", System.currentTimeMillis()) != 1) return
+                    if (dao.updateClaim(id, claim, updated, "正在尝试预约（第${attempt}/${taskMaxAttempts}次）", System.currentTimeMillis()) != 1) return
                     claim = updated
                     task.receipt = updated
                 }
@@ -988,6 +1049,9 @@ internal constructor(
                 val receipt =
                     JSONObject()
                         .also { if (!monitoring) it.put("retry", JSONObject(claim).getJSONObject("retry")) }
+                        .also { if (monitoring) JSONObject(claim).optJSONObject("monitor")?.let { monitor ->
+                            it.put("monitor", monitor)
+                        } }
                         .put("detail", selected)
                         .put("range", range)
                         .put(
@@ -1022,7 +1086,7 @@ internal constructor(
             reconcile(task)
             return
         } catch (e: Exception) {
-            if (!monitoring && BookingRetryPolicy.retry(e, sent, attempt, System.currentTimeMillis(), task.deadline)) {
+            if (!monitoring && BookingRetryPolicy.retry(e, sent, attempt, System.currentTimeMillis(), task.deadline, taskMaxAttempts)) {
                 val continuing = synchronized(this) {
                     val retry = JSONObject(claim).getJSONObject("retry")
                     val history = retry.optJSONArray("failures") ?: JSONArray()
@@ -1033,7 +1097,7 @@ internal constructor(
                     val updated = receipt.toString()
                     if (enabled && dao.plan(task.planId)?.enabled == true &&
                         dao.updateClaim(id, claim, updated,
-                            "第${attempt}/10次未完成：${ExecutionFailure.description(e, phase)}；稍后继续尝试",
+                            "第${attempt}/${taskMaxAttempts}次未完成：${ExecutionFailure.description(e, phase)}；稍后继续尝试",
                             System.currentTimeMillis()) == 1) {
                         claim = updated
                         task.receipt = updated
@@ -1056,7 +1120,7 @@ internal constructor(
                             else -> causeCode ?: "执行窗口结束"
                         }
                         finish(task, "EXPIRED", if (monitoring) "监控已结束，未预约到名额"
-                            else "执行窗口已结束，未预约成功（已尝试${attempt}/10次）。最后原因：" +
+                            else "执行窗口已结束，未预约成功（已尝试${attempt}/${taskMaxAttempts}次）。最后原因：" +
                                 cause, JSONObject(claim).put("failure", ExecutionFailure.diagnostic(e, phase)))
                     }
                 }
@@ -1070,11 +1134,18 @@ internal constructor(
             synchronized(this) {
                 val current = dao.task(id) ?: return
                 if (!sent && (current.state != "CLAIMED" || current.receipt != claim)) return
+                if (sent && current.state !in setOf("SENT", "UNKNOWN")) return
                 val rejection = (e as? SchoolSession.RejectedException)?.description()
                     ?: (e as? com.example.xmu_sports_booking.capture.SportsProtocol.ReadRejectedException)?.description()
                 val failure = ExecutionFailure.diagnostic(e, phase).put("at", System.currentTimeMillis())
                 val receipt = JSONObject(current.receipt).put("failure", failure)
                 if (sent) {
+                    if (e is SchoolSession.RejectedException && phase == "SUBMIT_BOOKING") {
+                        receipt.put("submission_rejection", e.description())
+                        if (e.status == 0 && e.stage == "提交预约") {
+                            definiteSubmissionRejection(e.schoolMessage)?.let { receipt.put("definite_rejection", it) }
+                        }
+                    }
                     finish(task, "UNKNOWN", "提交结果待核对，禁止自动重发" +
                         (rejection?.let { "。$it" } ?: "。${ExecutionFailure.description(e, phase)}"), receipt)
                 } else {
@@ -1083,7 +1154,7 @@ internal constructor(
                         task,
                         if (stopped) "CANCELLED" else "FAILED",
                         if (stopped) "计划已暂停" else "预约未完成：${rejection ?: ExecutionFailure.description(e, phase)}" +
-                            if (monitoring) "" else "（已尝试${attempt}/10次）",
+                            if (monitoring) "" else "（已尝试${attempt}/${taskMaxAttempts}次）",
                         receipt,
                     )
                 }
@@ -1096,24 +1167,29 @@ internal constructor(
 
     fun inspectTask(id: String): JSONObject = lookupTask(id, false, false)
 
-    fun releaseTask(id: String, confirmedNoOrder: Boolean): JSONObject {
+    fun releaseTask(id: String, confirmedNoOrder: Boolean): JSONObject = synchronized(orderPagingLock) {
         require(confirmedNoOrder) { "RECONCILIATION_CONFIRMATION_REQUIRED" }
         val task = synchronized(this) { dao.task(id) ?: error("INVALID_TASK") }
+        if (task.state !in setOf("UNKNOWN", "SENT", "CLAIMED", "PENDING"))
+            return@synchronized jsonTask(task).put("can_release", false)
         require(JSONObject(task.receipt).optJSONObject("last_lookup")?.optString("result") == "NO_MATCH") {
             "RECONCILIATION_CHECK_REQUIRED"
         }
         // Read school orders again; a newly visible order must win over the earlier empty result.
-        return lookupTask(id, true, false)
+        lookupTask(id, true, false)
     }
 
-    private fun lookupTask(id: String, confirmedNoOrder: Boolean, allowSent: Boolean): JSONObject {
+    private fun lookupTask(id: String, confirmedNoOrder: Boolean, allowSent: Boolean): JSONObject =
+        synchronized(orderPagingLock) {
         val task = synchronized(this) { dao.task(id) ?: error("INVALID_TASK") }
+        if (task.state !in setOf("UNKNOWN", "SENT", "CLAIMED", "PENDING"))
+            return@synchronized jsonTask(task).put("can_release", false)
         check(task.state == "UNKNOWN" || (allowSent && task.state == "SENT")) { "TASK_IN_PROGRESS" }
         val target = JSONObject(task.target)
         val owner = ownerDigest()
         val currentEpoch = epoch()
         check(owner == target.getString("owner_digest")) { "OWNER_MISMATCH" }
-        return sessions().use { school ->
+        sessions().use { school ->
             val orders = school.orders(true)
             cacheCurrent("orders", orders, owner, currentEpoch)
             applyLookup(task, school, orders, owner, currentEpoch, confirmedNoOrder)
@@ -1131,6 +1207,21 @@ internal constructor(
                 }
                 val receipt = JSONObject(current.receipt)
                 val checkedAt = System.currentTimeMillis()
+                // Older versions recorded the explicit response in the task message only.
+                val failure = receipt.optJSONObject("failure")
+                if (!receipt.has("submission_rejection") && failure?.optString("phase") == "SUBMIT_BOOKING" &&
+                    failure.optString("code") == "SCHOOL_REJECTED") {
+                    val prefix = "提交结果待核对，禁止自动重发。学校拒绝请求（步骤：提交预约，状态：0）："
+                    val original = dao.messageText("${current.id}:UNKNOWN")
+                    if (original != null && original.startsWith(prefix)) {
+                        val description = original.removePrefix("提交结果待核对，禁止自动重发。")
+                        receipt.put("submission_rejection", description)
+                        definiteSubmissionRejection(original.removePrefix(prefix))?.let { receipt.put("definite_rejection", it) }
+                    }
+                }
+                val definiteRejection = receipt.optString("definite_rejection")
+                val rejectionReason = receipt.optString("submission_rejection").takeIf { it.isNotBlank() }
+                val rejectionNote = rejectionReason?.let { "。原提交结果：$it" } ?: ""
                 receipt.put("last_lookup", JSONObject().put("checked_at", checkedAt)
                     .put("result", if (matches.length() == 0) "NO_MATCH" else "MATCHED"))
                 when {
@@ -1142,19 +1233,27 @@ internal constructor(
                             else "预约成功，已核对学校订单", receipt.put("order", order))
                     }
                     matches.length() > 1 -> finish(current, "UNKNOWN",
-                        "学校有多条对应订单，请到学校入口核对；保留阻塞，不会重新提交", receipt)
+                        "学校有多条对应订单，请到学校入口核对；保留阻塞，不会重新提交$rejectionNote", receipt)
                     confirmedNoOrder -> finish(current, "FAILED",
                         "已查单且用户确认学校无对应订单，旧任务阻塞已解除；未重新提交",
                         receipt.put("manual_resolution", JSONObject().put("confirmed_no_order_at", checkedAt)))
+                    definiteRejection == "CAPACITY_FULL" && MonitorRules.enabled(JSONObject(current.target)) &&
+                        deferMonitor(current, current.receipt, "学校预约名额已满", expectedState = current.state) ->
+                        return@synchronized jsonTask(dao.task(task.id)).put("can_release", false)
+                    definiteRejection in setOf("CAPACITY_FULL", "CAPTCHA_REJECTED") ->
+                        finish(current, "FAILED", "学校明确拒绝且查无对应订单，阻塞已解除$rejectionNote", receipt)
                     else -> finish(current, "UNKNOWN",
-                        "已完整读取学校订单，未找到对应预约；请核对学校原入口后确认解除阻塞，不会自动重发", receipt)
+                        "已完整读取学校订单，未找到对应预约；请核对学校原入口后确认解除阻塞，不会自动重发$rejectionNote", receipt)
                 }
-                jsonTask(dao.task(task.id)).put("can_release", matches.length() == 0 && !confirmedNoOrder)
+                val resolved = dao.task(task.id)
+                jsonTask(resolved).put("can_release",
+                    resolved.state == "UNKNOWN" && matches.length() == 0 && !confirmedNoOrder)
         }
     }
 
     fun reconcile(task: LocalDatabase.Task) {
-        for (attempt in 1..BookingRetryPolicy.MAX_ATTEMPTS) {
+        val reconcileMax = maxAttempts(JSONObject(task.target))
+        for (attempt in 1..reconcileMax) {
             try {
                 if (attempt > 1) Thread.sleep(BookingRetryPolicy.DELAY_MS)
                 val current = synchronized(this) { dao.task(task.id) } ?: return
@@ -1162,15 +1261,17 @@ internal constructor(
                 val result = lookupTask(task.id, false, true)
                 if (result.getString("state") != "UNKNOWN") return
             } catch (error: Exception) {
-                val retry = BookingRetryPolicy.transientRead(error) && attempt < BookingRetryPolicy.MAX_ATTEMPTS
-                synchronized(this) {
-                    val current = dao.task(task.id) ?: return
-                    if (current.state !in setOf("SENT", "UNKNOWN")) return
-                    val receipt = JSONObject(current.receipt).put("lookup_failure",
-                        ExecutionFailure.diagnostic(error, "CHECK_RESULT").put("attempts", attempt))
-                    finish(current, "UNKNOWN", if (retry)
-                        "核对学校订单超时或暂未完成（第${attempt}/10次），稍后继续核对；不会重新提交"
-                        else "查单未完成（已尝试${attempt}/10次），请联网或更新授权后重试；不会重新提交", receipt)
+                val retry = BookingRetryPolicy.transientRead(error) && attempt < reconcileMax
+                synchronized(orderPagingLock) {
+                    synchronized(this) {
+                        val current = dao.task(task.id) ?: return
+                        if (current.state !in setOf("SENT", "UNKNOWN")) return
+                        val receipt = JSONObject(current.receipt).put("lookup_failure",
+                            ExecutionFailure.diagnostic(error, "CHECK_RESULT").put("attempts", attempt))
+                        finish(current, "UNKNOWN", if (retry)
+                            "核对学校订单超时或暂未完成（第${attempt}/${reconcileMax}次），稍后继续核对；不会重新提交"
+                            else "查单未完成（已尝试${attempt}/${reconcileMax}次），请联网或更新授权后重试；不会重新提交", receipt)
+                    }
                 }
                 if (!retry) return
             }

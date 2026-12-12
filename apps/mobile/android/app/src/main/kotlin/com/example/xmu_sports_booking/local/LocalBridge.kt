@@ -61,6 +61,11 @@ class LocalBridge(private val activity: FlutterActivity, private val channel: Me
                                 when (call.method) {
                                     "home" -> engine.home().also { engine.requestReconciliation() }
                                     "syncOrders" -> engine.syncOrders()
+                                    "cancelOrder" -> {
+                                        check(call.argument<Boolean>("confirmed") == true) { "ORDER_CANCELLATION_CONFIRMATION_REQUIRED" }
+                                        engine.cancelOrder(call.argument<String>("id") ?: "")
+                                        null
+                                    }
                                     "warmReadSession" -> {
                                         SchoolSession.openReadOnly(activity).use { it.stadiumList() }
                                         null

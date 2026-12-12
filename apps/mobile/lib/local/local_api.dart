@@ -34,6 +34,9 @@ class LocalApi {
       channel.invokeMethod<T>(method, args);
   Future<Json> home() async =>
       jsonDecode((await call<String>('home'))!) as Json;
+  Future<void> cancelOrder(String id) async {
+    await call<void>('cancelOrder', {'id': id, 'confirmed': true});
+  }
   Future<void> warmReadSession() async { await call<void>('warmReadSession'); }
   Future<List<Json>> syncOrders() async =>
       (jsonDecode((await call<String>('syncOrders'))!) as List).cast<Json>();
@@ -84,6 +87,9 @@ String localError(Object error) {
         'MONITOR_INTERVAL_INVALID': '监控检查间隔须为10至600秒',
         'AUTH_REQUIRED': '请先在本机获取或更新学校授权',
         'ENTRY_PASS_UNAVAILABLE': '学校当前未提供可用入场二维码，请核对订单是否有效或已核销',
+        'ORDER_NOT_FOUND': '学校订单中未找到该预约，请重新同步',
+        'ORDER_NOT_CANCELLABLE': '学校当前状态不支持取消这笔预约，请同步订单后查看',
+        'ORDER_CANCELLATION_UNCONFIRMED': '取消结果尚未确认，请先同步学校订单核对状态',
         'READ_CHECK_REJECTED': '学校未接受已保存的授权，请在微信重新进入体育预约页面，再到本机设置更新学校授权后查单；待核对记录会保留',
         'READ_CHECK_IDENTITY_REJECTED': '学校本人身份校验未通过，请更新学校授权后查单',
         'READ_CHECK_LOGIN_REJECTED': '学校未能建立体育会话，请更新学校授权后查单；待核对记录会保留',

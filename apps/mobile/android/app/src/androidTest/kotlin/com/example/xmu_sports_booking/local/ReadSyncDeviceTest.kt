@@ -27,7 +27,9 @@ class ReadSyncDeviceTest {
             }
         }
     }
-    private fun reader(wire: SchoolSession.Wire): SchoolSession {
+    private fun reader(wire: SchoolSession.Wire) = session(true, wire)
+
+    private fun session(readOnly: Boolean, wire: SchoolSession.Wire): SchoolSession {
         val fields = TreeMap(mapOf("timestamp" to "1793588880", "nonce" to "123456",
             "course_id" to "0", "uid" to "4242", "card_id" to "12345678", "login_type" to "4",
             "type" to "1", "school_id" to "1", "student_num" to "12345678", "user_type" to "2", "token" to "synthetic-test-token"))
@@ -36,12 +38,58 @@ class ReadSyncDeviceTest {
             SchoolSession.Wire::class.java, String::class.java, JSONArray::class.java, Boolean::class.javaPrimitiveType)
         constructor.isAccessible = true
         val session = constructor.newInstance(JSONObject().put("fields", JSONObject(fields)), wire, "synthetic-session", null, true)
-        SchoolSession::class.java.getDeclaredField("readOnly").apply { isAccessible = true }.setBoolean(session, true)
+        SchoolSession::class.java.getDeclaredField("readOnly").apply { isAccessible = true }.setBoolean(session, readOnly)
         return session
     }
     private fun reply(data: Any) = SchoolSession.Reply(JSONObject().put("status", 1).put("data", data))
     private fun order(id: String) = JSONObject().put("uid", "4242").put("order_id", id)
         .put("stadium_name", "Synthetic Pool").put("project_name", "Swimming")
+
+    @Test fun cancellationChecksOwnershipAndStatusAndConfirmsAfterLostResponse() {
+        var status = 1
+        var writes = 0
+        val wire = SchoolSession.Wire { route, values, _, referer, _ ->
+            when (route.substringAfterLast('/')) {
+                "mySubscribe" -> reply(JSONArray().put(order("owned")))
+                "orderDetails" -> reply(order("owned").put("audit_status", status))
+                "cancelOrder" -> {
+                    assertEquals(mapOf("order_id" to "owned", "school_id" to "1", "order_num" to ""), values)
+                    assertTrue(referer.endsWith("id=owned&uid=4242") || referer.endsWith("uid=4242&id=owned"))
+                    writes++
+                    status = 3
+                    throw java.net.SocketTimeoutException()
+                }
+                else -> error("UNEXPECTED_ROUTE")
+            }
+        }
+        reader(wire).use {
+            try { it.cancelOrder("owned") {}; fail("read session must not cancel") }
+            catch (e: Exception) { assertEquals("READ_ROUTE_REFUSED", e.message) }
+        }
+        session(false, wire).use {
+            try { it.cancelOrder("missing") {}; fail("unlisted order must not cancel") }
+            catch (e: Exception) { assertEquals("ORDER_NOT_FOUND", e.message) }
+            it.cancelOrder("owned") {}
+            it.cancelOrder("owned") { fail("already cancelled must not send") }
+            assertEquals(1, writes)
+        }
+    }
+
+    @Test fun cancellationWithoutConfirmedFinalStatusIsNotRepeated() {
+        var writes = 0
+        session(false) { route, _, _, _, _ ->
+            when (route.substringAfterLast('/')) {
+                "mySubscribe" -> reply(JSONArray().put(order("owned")))
+                "orderDetails" -> reply(order("owned").put("audit_status", 1))
+                "cancelOrder" -> { writes++; reply(JSONArray()) }
+                else -> error("UNEXPECTED_ROUTE")
+            }
+        }.use {
+            try { it.cancelOrder("owned") {}; fail("school final state was not confirmed") }
+            catch (e: Exception) { assertEquals("ORDER_CANCELLATION_UNCONFIRMED", e.message) }
+            assertEquals(1, writes)
+        }
+    }
 
     @Test fun qrReusesRecentDetailsOnlyAfterRefreshingActiveOrderStatus() {
         val lists = AtomicInteger(); val details = AtomicInteger()

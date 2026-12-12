@@ -24,6 +24,7 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
+      if (call.method == 'settings') return null;
       if (call.method == 'capture') {
         if (failure != null) throw PlatformException(code: failure!);
         return {...status, 'connection_port': 38721};
@@ -59,6 +60,20 @@ void main() {
         scrollable: find.byType(Scrollable).first);
     expect(find.text('授权已在本机加密保存'), findsOneWidget);
     expect(calls.where((c) => c.method == 'forget' || c.method == 'pair'), isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('first-time authorization can open wireless debugging settings before pairing', (tester) async {
+    status['has_token'] = false;
+    status['adb_paired'] = false;
+    await tester.pumpWidget(const MaterialApp(home: OwnSportsCapturePage()));
+    await tester.pumpAndSettle();
+    final shortcut = find.text('打开无线调试设置');
+    await tester.ensureVisible(shortcut);
+    await tester.tap(shortcut);
+    await tester.pumpAndSettle();
+    expect(calls.where((call) => call.method == 'settings'), hasLength(1));
+    expect(calls.where((call) => call.method == 'pair'), isEmpty);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

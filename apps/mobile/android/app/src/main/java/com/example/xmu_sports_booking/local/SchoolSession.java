@@ -15,6 +15,7 @@ public final class SchoolSession implements AutoCloseable {
   public static final String HOST = "xdty.xmu.edu.cn",
       PREFIX = "/bdlp_h5_fitness_test/public/index.php";
   private static final String BASE = "https://" + HOST;
+  private static final String CANCEL_ORDER = "/index/stadium/cancelOrder";
   private static final Set<String> ROUTES =
       Set.of(
           "/index/index/checklogin",
@@ -23,6 +24,7 @@ public final class SchoolSession implements AutoCloseable {
           "/stadium/interval/getInterval",
           "/index/stadium/mySubscribe",
           "/index/stadium/orderDetails",
+          CANCEL_ORDER,
           "/index/Stadium/getVenueConfig",
           "/index/stadium/chooseVerify",
           "/index/Stadium/addOrder",
@@ -137,6 +139,7 @@ public final class SchoolSession implements AutoCloseable {
       case "checklogin": return "学校登录";
       case "mySubscribe": return "读取学校订单";
       case "orderDetails": return "读取订单详情";
+      case "cancelOrder": return "取消预约";
       case "getStadiumDetails": return "读取场馆详情";
       case "getStadiumList": return "读取场馆目录";
       case "getInterval": return "查询时段";
@@ -313,7 +316,7 @@ public final class SchoolSession implements AutoCloseable {
   private Reply callInContext(String route, Map<String, String> values, boolean image) throws Exception {
     require(ROUTES.contains(route), "ROUTE_REFUSED");
     require(!readOnly || (!image && !route.endsWith("addOrder") && !route.endsWith("chooseVerify")
-        && !route.endsWith("checklogin") && !route.endsWith("captcha")), "READ_ROUTE_REFUSED");
+        && !route.endsWith("checklogin") && !route.endsWith("captcha") && !CANCEL_ORDER.equals(route)), "READ_ROUTE_REFUSED");
     Reply r;
     long started = readOnly ? android.os.SystemClock.elapsedRealtime() : 0;
     try { r = wire.call(route, values, cookie, referer, image); }
@@ -342,13 +345,65 @@ public final class SchoolSession implements AutoCloseable {
         !route.endsWith("addOrder")
             && !route.endsWith("chooseVerify")
             && !route.endsWith("checklogin")
-            && !route.endsWith("captcha"),
+            && !route.endsWith("captcha")
+            && !CANCEL_ORDER.equals(route),
         "READ_ROUTE_REFUSED");
     return call(route, values, false).json;
   }
 
   public JSONArray orders(boolean expand) throws Exception {
     return orders(expand, null);
+  }
+
+  /** Only an explicitly confirmed operation on a live, owner-verified order may cancel. */
+  public void cancelOrder(String id, Runnable beforeSend) throws Exception {
+    require(!readOnly, "READ_ROUTE_REFUSED");
+    require(id != null && !id.isBlank() && id.length() <= 128, "ORDER_ID_INVALID");
+    JSONArray rows = orders(false, id);
+    require(rows.length() > 0 && id.equals(rows.getJSONObject(rows.length() - 1).optString("order_id")),
+        "ORDER_NOT_FOUND");
+
+    String previousReferer = referer;
+    referer = BASE + "/bdlp_h5_fitness_test/view/stadium/order.html?"
+        + encode(Map.of("id", id, "uid", fields.get("uid")));
+    try {
+      Map<String, String> lookup = Map.of("order_id", id, "order_num", "");
+      int current = cancellationStatus(id, lookup);
+      if (current == 3) return;
+      require(current == 1, "ORDER_NOT_CANCELLABLE");
+      beforeSend.run();
+      Exception failure = null;
+      try {
+        call(CANCEL_ORDER, Map.of("order_id", id, "school_id", fields.get("school_id"),
+            "order_num", ""), false);
+      } catch (Exception e) {
+        failure = e;
+      } finally {
+        // Discard the cancelled order's previously read status and QR material.
+        synchronized (SchoolSession.class) {
+          sharedReadContext.details.remove(id);
+          readOwnedOrders.remove(id);
+        }
+      }
+      try {
+        if (cancellationStatus(id, lookup) == 3) return;
+      } catch (Exception e) {
+        throw new Exception("ORDER_CANCELLATION_UNCONFIRMED", e);
+      }
+      if (failure instanceof RejectedException) throw failure;
+      throw new Exception("ORDER_CANCELLATION_UNCONFIRMED", failure);
+    } finally {
+      referer = previousReferer;
+    }
+  }
+
+  private int cancellationStatus(String id, Map<String, String> lookup) throws Exception {
+    JSONObject detail = read("/index/stadium/orderDetails", lookup).getJSONObject("data");
+    require(id.equals(detail.optString("order_id")), "ORDER_DETAILS_IDENTITY_MISMATCH");
+    require(!detail.has("uid") || fields.get("uid").equals(detail.optString("uid")), "OWNER_MISMATCH");
+    require(!detail.has("student_num") || fields.get("student_num").equals(detail.optString("student_num")),
+        "OWNER_MISMATCH");
+    return detail.optInt("audit_status", -1);
   }
 
   /** UI pagination only. Booking baselines and reconciliation still use the complete orders(). */

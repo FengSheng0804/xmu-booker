@@ -23,8 +23,9 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
   final release = TextEditingController(text: '07:00:00');
   final execute = TextEditingController(text: '07:00:00');
   final daysBefore = TextEditingController(text: '1');
-  final window = TextEditingController(text: '120');
+  final window = TextEditingController(text: '300');
   final lead = TextEditingController(text: '15');
+  final maxAttempts = TextEditingController(text: '30');
   final priority = TextEditingController(text: '1');
   final ranges = List.generate(7, (_) => TextEditingController());
   static const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
@@ -55,6 +56,25 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
     return sName;
   }
 
+  /// Default to Xiangan gym (stadium_id=16); fall back to first venue if not found.
+  Json _defaultVenue() {
+    const xianganGymKey = '16_14_8';
+    final match = widget.venues.where((v) => venueKey(v) == xianganGymKey);
+    if (match.isNotEmpty) return match.first;
+    // Fall back to any Xiangan campus venue, then first overall
+    final xiangan = widget.venues.where((v) => venueCampus(v) == '翔安校区');
+    return xiangan.isNotEmpty ? xiangan.first : widget.venues.first;
+  }
+
+  String _defaultPlanName() {
+    final venueName = '${venue['project_name'] ?? venue['stadium_name'] ?? '场馆'}'.trim();
+    final campus = venueCampus(venue);
+    final tomorrow = beijingToday().add(const Duration(days: 1));
+    const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
+    final weekday = weekdays[tomorrow.weekday - 1];
+    return '$campus$venueName 周$weekday';
+  }
+
   @override
   void initState() {
     super.initState();
@@ -63,7 +83,7 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
     pollSeconds = (p?['poll_seconds'] as num?)?.toInt() ?? 30;
     monitorStartAt = (p?['monitor_start_at'] as num?)?.toInt() ?? DateTime.now().millisecondsSinceEpoch;
     monitorEndAt = (p?['monitor_end_at'] as num?)?.toInt() ?? monitorStartAt + 3600000;
-    venue = p?['venue'] as Json? ?? widget.initialVenue ?? widget.venues.first;
+    venue = p?['venue'] as Json? ?? widget.initialVenue ?? _defaultVenue();
     venues = [...widget.venues];
     final current = venues.where((v) => venueKey(v) == venueKey(venue));
     if (current.isEmpty) {
@@ -81,12 +101,15 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
       daysBefore.text = '${p['days_before']}';
       window.text = '${p['window_seconds']}';
       lead.text = '${p['prepare_lead_seconds']}';
+      maxAttempts.text = '${(p['max_attempts'] as num?)?.toInt() ?? 30}';
       priority.text = '${p['priority']}';
       confirmed = p['rule_confirmed'] == true;
       final days = p['weekdays'] as Map;
       for (var i = 0; i < 7; i++) {
         ranges[i].text = ((days['${i + 1}'] as List?) ?? []).join(', ');
       }
+    } else {
+      name.text = _defaultPlanName();
     }
     for (final c in ranges) {
       c.addListener(() {
@@ -104,6 +127,7 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
       daysBefore,
       window,
       lead,
+      maxAttempts,
       priority,
       ...ranges
     ]) {
@@ -297,6 +321,7 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
         'days_before': monitoring ? 0 : int.parse(daysBefore.text),
         'window_seconds': monitoring ? 120 : int.parse(window.text),
         'prepare_lead_seconds': monitoring ? 0 : int.parse(lead.text),
+        'max_attempts': int.parse(maxAttempts.text),
         'priority': int.parse(priority.text),
         'rule_confirmed': confirmed,
         'enabled': true,
@@ -524,6 +549,13 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
                         int.parse(s) <= 120
                     ? null
                     : '填写0至120'),
+            text('最大重试次数', maxAttempts,
+                hint: '窗口内最多尝试预约的次数，默认30',
+                validate: (s) => int.tryParse(s ?? '') != null &&
+                        int.parse(s!) >= 1 &&
+                        int.parse(s) <= 99
+                    ? null
+                    : '填写1至99'),
             ] else ...[
               const Text('监控设置', style: TextStyle(fontWeight: FontWeight.bold)),
               const Text('监控期间持续在后台检查，耗电和网络使用会增加。当前满员时继续等待；成功、截止或暂停后结束。所有时间均为北京时间，最长72小时。'),
