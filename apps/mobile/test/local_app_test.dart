@@ -377,13 +377,17 @@ void main() {
     await tester.enterText(ranges, '08:00-09:00');
     FocusManager.instance.primaryFocus?.unfocus();
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('我已核对学校当前放号规则'));
+    final planScroll = find.descendant(
+      of: find.byType(ListView),
+      matching: find.byType(Scrollable),
+    ).first;
+    await tester.scrollUntilVisible(find.text('我已核对学校当前放号规则'), 250,
+        scrollable: planScroll);
     await tester.pumpAndSettle();
     await tester.tap(find.text('我已核对学校当前放号规则'));
     await tester.pumpAndSettle();
-    await tester.dragUntilVisible(find.text('保存到本机'),
-        find.byType(Scrollable).first, const Offset(0, -300));
-    await tester.ensureVisible(find.widgetWithText(FilledButton, '保存到本机'));
+    await tester.scrollUntilVisible(find.widgetWithText(FilledButton, '保存到本机'),
+        250, scrollable: planScroll);
     await tester.pumpAndSettle();
     await tester.tap(find.text('保存到本机'));
     await tester.pumpAndSettle();
