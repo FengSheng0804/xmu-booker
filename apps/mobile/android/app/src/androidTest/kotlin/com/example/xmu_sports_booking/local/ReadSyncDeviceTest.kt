@@ -125,7 +125,7 @@ class ReadSyncDeviceTest {
             if (route.endsWith("mySubscribe")) reply(JSONArray().put(order("owned")))
             else {
                 count.incrementAndGet(); entered.countDown()
-                check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
                 reply(order("owned").put("qrcode","synthetic-code").put("details",JSONArray().put(
                     JSONObject().put("status",1).put("details_id","123").put("date","2026-11-14")
                         .put("interval_time","12:00-14:00"))))
@@ -141,9 +141,16 @@ class ReadSyncDeviceTest {
                     qrThread.set(Thread.currentThread())
                     session.orderEntryPass("owned")
                 }
-                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
-                while (qrThread.get()?.state != Thread.State.WAITING && System.nanoTime() < deadline) Thread.yield()
-                assertEquals(Thread.State.WAITING, qrThread.get()?.state)
+                fun qrIsWaitingForDetail(): Boolean {
+                    val thread = qrThread.get() ?: return false
+                    if (thread.state != Thread.State.WAITING) return false
+                    val stack = thread.stackTrace
+                    return stack.any { it.className == "java.util.concurrent.FutureTask" && it.methodName == "get" } &&
+                        stack.any { it.className == SchoolSession::class.java.name && it.methodName == "readOrderDetail" }
+                }
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+                while (!qrIsWaitingForDetail() && System.nanoTime() < deadline) Thread.sleep(10)
+                assertTrue("QR read should join the in-flight detail request", qrIsWaitingForDetail())
                 release.countDown()
                 assertEquals(1, times.get(5, java.util.concurrent.TimeUnit.SECONDS).length())
                 assertEquals(1, qr.get(5, java.util.concurrent.TimeUnit.SECONDS).getJSONArray("passes").length())
