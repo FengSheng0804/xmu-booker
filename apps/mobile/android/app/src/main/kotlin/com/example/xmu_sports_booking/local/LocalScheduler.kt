@@ -63,6 +63,35 @@ object LocalScheduler {
                 .notify(id, notification(context, text))
     }
 
+    // Frequent inventory checks must not use the result or verification channel.
+    internal fun executionNotification(context: Context): Notification {
+        val channel = "booking_execution_silent"
+        context.getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(channel, "预约执行状态", NotificationManager.IMPORTANCE_LOW).apply {
+                setSound(null, null)
+                enableVibration(false)
+                setShowBadge(false)
+            }
+        )
+        val open = PendingIntent.getActivity(
+            context, 4100, context.packageManager.getLaunchIntentForPackage(context.packageName),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return Notification.Builder(context, channel)
+            .setSmallIcon(android.R.drawable.ic_menu_today)
+            .setContentTitle("预约任务运行中")
+            .setContentText("可在计划菜单暂停")
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .apply {
+                if (Build.VERSION.SDK_INT >= 31) {
+                    setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED)
+                }
+            }
+            .build()
+    }
+
     fun schedule(context: Context) {
         val engine = LocalEngine.get(context)
         if (engine.isolated) return // Synthetic service tests never replace the owner's alarms.
@@ -145,7 +174,7 @@ class LocalBookingService : Service() {
     override fun onCreate() {
         super.onCreate()
         active = true
-        startForeground(4100, LocalScheduler.notification(this, "正在执行本机预约窗口，可在App中暂停"))
+        startForeground(4100, LocalScheduler.executionNotification(this))
         wake =
             getSystemService(PowerManager::class.java)
                 .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "xmu:booking")
