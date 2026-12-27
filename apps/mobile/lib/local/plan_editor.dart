@@ -66,13 +66,48 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
     return xiangan.isNotEmpty ? xiangan.first : widget.venues.first;
   }
 
-  String _defaultPlanName() {
-    final venueName = '${venue['project_name'] ?? venue['stadium_name'] ?? '场馆'}'.trim();
-    final campus = venueCampus(venue);
-    final tomorrow = beijingToday().add(const Duration(days: 1));
-    const weekdays = ['一', '二', '三', '四', '五', '六', '日'];
-    final weekday = weekdays[tomorrow.weekday - 1];
-    return '$campus$venueName 周$weekday';
+  String? _generatedName;
+  static final _rangePattern =
+      RegExp(r'^(?:[01]\d|2[0-3]):[0-5]\d-(?:[01]\d|2[0-3]):[0-5]\d$');
+
+  void _updatePlanName() {
+    if (widget.plan != null ||
+        (name.text.isNotEmpty && name.text != _generatedName)) {
+      return;
+    }
+    final groups = <String, List<String>>{};
+    for (var i = 0; i < ranges.length; i++) {
+      if (repeat != 'WEEKLY' && i != date.weekday - 1) continue;
+      final times = getSelectedRanges(i).where(_rangePattern.hasMatch).join('、');
+      if (times.isNotEmpty) {
+        groups.putIfAbsent(times, () => []).add('周${weekdays[i]}');
+      }
+    }
+    final mode = monitoring ? '监控' : '预约';
+    final schedule = groups.isEmpty
+        ? (repeat == 'WEEKLY' ? '每周' : '周${weekdays[date.weekday - 1]}')
+        : groups.entries
+            .map((e) => '${e.value.join('、')} ${e.key}')
+            .join('，');
+    final label = venueLabel(venue);
+    var suffix = ' $mode $schedule';
+    // Keep the first entry day and time visible within the native 80-unit limit.
+    if (label.length + suffix.length > 80 && groups.isNotEmpty) {
+      final first = groups.entries.first;
+      final more = groups.length > 1 || first.value.length > 1 || first.key.contains('、');
+      suffix = ' $mode ${first.value.first} ${first.key.split('、').first}${more ? '等' : ''}';
+    }
+    var short = label;
+    if (short.length + suffix.length > 80) {
+      short = short.substring(0, 79 - suffix.length);
+      if (RegExp(r'[\uD800-\uDBFF]$').hasMatch(short)) {
+        short = short.substring(0, short.length - 1);
+      }
+      short = '$short…';
+    }
+    final generated = '$short$suffix';
+    _generatedName = generated;
+    if (name.text != generated) name.text = generated;
   }
 
   @override
@@ -109,11 +144,11 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
         ranges[i].text = ((days['${i + 1}'] as List?) ?? []).join(', ');
       }
     } else {
-      name.text = _defaultPlanName();
+      _updatePlanName();
     }
     for (final c in ranges) {
       c.addListener(() {
-        if (mounted) setState(() {});
+        if (mounted) setState(_updatePlanName);
       });
     }
   }
@@ -257,6 +292,7 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
 
   void changeVenue(Json selected) {
     venue = selected;
+    _updatePlanName();
     slots = [];
     slotMessage = null;
     error = null;
@@ -350,7 +386,10 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
                 DropdownMenuItem(value: 'TIMED', child: Text('定时执行')),
                 DropdownMenuItem(value: 'MONITOR', child: Text('监控余量')),
               ], onChanged: busy ? null : (value) => setState(() {
-                executionMode = value!; if (monitoring) repeat = 'ONCE'; confirmed = false;
+                executionMode = value!;
+                if (monitoring) repeat = 'ONCE';
+                _updatePlanName();
+                confirmed = false;
               }))),
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
@@ -399,7 +438,10 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
                     DropdownMenuItem(value: 'ONCE', child: Text('单次')),
                     DropdownMenuItem(value: 'WEEKLY', child: Text('每周'))
                   ],
-                  onChanged: busy ? null : (v) => setState(() => repeat = v!)),
+                  onChanged: busy ? null : (v) => setState(() {
+                    repeat = v!;
+                    _updatePlanName();
+                  })),
             ),
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 8),
@@ -430,6 +472,7 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
                               if (picked != null && mounted) {
                                 setState(() {
                                   date = picked;
+                                  _updatePlanName();
                                   slots = [];
                                   slotMessage = null;
                                 });
@@ -515,8 +558,7 @@ class _LocalPlanEditorState extends State<LocalPlanEditor> {
                     return '候选时段不能重复';
                   }
                   for (final t in r) {
-                    if (!RegExp(r'^(?:[01]\d|2[0-3]):[0-5]\d-(?:[01]\d|2[0-3]):[0-5]\d$')
-                            .hasMatch(t) ||
+                    if (!_rangePattern.hasMatch(t) ||
                         t.split('-')[0].compareTo(t.split('-')[1]) >= 0) {
                       return '请填写有效的起止时间';
                     }
